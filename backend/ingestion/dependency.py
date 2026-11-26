@@ -6,7 +6,7 @@ from ingestion.chunker import JS_TS_PARSERS, CodeChunk, get_node_text, py_parser
 from ingestion.loader import LoadedFile
 
 # Bump when import/call/inheritance extraction changes, so stored edge metadata is rebuilt.
-DEPENDENCY_VERSION = 1
+DEPENDENCY_VERSION = 2
 
 CODE_EXTENSIONS = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
 BARREL_FILES = ("__init__.py", "index.ts", "index.tsx", "index.js", "index.jsx")
@@ -194,6 +194,13 @@ class DependencyAnalyzer:
                     for c in node.children:
                         if c.type in {"import_clause", "export_clause"}:
                             _collect_identifiers(c, code_bytes, syms)
+                            for specifier in c.named_children:
+                                for item in ([specifier] if specifier.type == "import_specifier" else specifier.named_children):
+                                    if item.type == "import_specifier":
+                                        name = item.child_by_field_name("name")
+                                        alias = item.child_by_field_name("alias")
+                                        if name is not None and alias is not None:
+                                            summary.import_aliases[get_node_text(alias, code_bytes)] = get_node_text(name, code_bytes)
                     summary.raw_imports.append((spec, syms))
                     return
                 if ntype == "import_statement":
@@ -407,7 +414,8 @@ class DependencyAnalyzer:
                 # Priority 1: Direct `self.method()` or `this.method()` -> same class or base class
                 if receiver in {"self", "cls", "this"} and c.parent_class:
                     allowed_classes = {c.parent_class} | set(c.inherits_from)
-                    matched_targets = [t for t in target_defs if t.parent_class in allowed_classes]
+                    matched_targets = [t for t in target_defs if t.parent_class in allowed_classes
+                                       and (t.file_path == c.file_path or t.file_path in imported_set)]
 
                 # A receiver such as ``client.save()`` cannot be resolved safely without
                 # type/binding analysis. Do not invent same-file edges for it.
@@ -419,12 +427,10 @@ class DependencyAnalyzer:
                     matched_targets = [t for t in target_defs if t.file_path == c.file_path]
 
                 # Priority 3: Defined in a file imported by this file
-                if not matched_targets:
+                if not matched_targets and resolved_name in {
+                    name for _, names in file_ast.raw_imports for name in names
+                }:
                     matched_targets = [t for t in target_defs if t.file_path in imported_set]
-
-                # Priority 4: Repo-wide fallback ONLY if uniquely defined in a single file across the repo
-                if not matched_targets and len({t.file_path for t in target_defs}) == 1:
-                    matched_targets = target_defs
 
                 if matched_targets:
                     if resolved_name not in resolved_callees:
