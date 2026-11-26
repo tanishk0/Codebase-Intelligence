@@ -146,7 +146,7 @@ class CodebaseRetriever:
                 candidates.append(item)
         t_search = (time.perf_counter() - t_search_start) * 1000.0
 
-        # 3. The cross-encoder sees every unique hybrid candidate and determines final top-K order.
+        # 3. Score every candidate, reject weak matches, then fit relevant code to the context budget.
         model_candidates = NvidiaCrossEncoderReranker.deduplicate(candidates)
         if len(model_candidates) > 1000:
             raise RuntimeError("Too many retrieval candidates for the reranking model. Reduce RETRIEVAL_CANDIDATE_POOL.")
@@ -156,10 +156,11 @@ class CodebaseRetriever:
             model_candidates,
             top_k=len(model_candidates),
         )
+        relevant = NvidiaCrossEncoderReranker.relevant(ranked)
         top_chunks = self.assembler.select_primary(ranked, settings.RETRIEVAL_TOP_K)
         t_rerank = (time.perf_counter() - t_rerank_start) * 1000.0
 
-        # 4. Expand context with enclosing class headers, file preambles, and 1-hop dependency neighbors (capped at 4)
+        # 4. Supporting context must independently pass query relevance as well.
         t_exp_start = time.perf_counter()
         neighbors: list[dict[str, Any]] = []
         if repo_id and top_chunks:
@@ -175,8 +176,15 @@ class CodebaseRetriever:
                 file_paths=matched_files,
                 parent_classes=matched_classes,
                 dependency_symbols=dep_symbols,
-                max_dependency_chunks=settings.RETRIEVAL_MAX_SUPPORTING_CHUNKS,
+                max_dependency_chunks=settings.RETRIEVAL_MAX_SUPPORTING_CHUNKS
+                if settings.RETRIEVAL_MAX_SUPPORTING_CHUNKS is not None else self.candidate_pool,
             )
+        neighbors = NvidiaCrossEncoderReranker.deduplicate(neighbors)
+        support_candidates = len(neighbors)
+        if neighbors:
+            neighbors = NvidiaCrossEncoderReranker.relevant(self.model_reranker.rerank(
+                plan.standalone_query, neighbors, top_k=len(neighbors),
+            ))
 
         # 5. Merge overlapping spans and enforce token budget
         assembled = self.assembler.assemble(top_chunks, neighbor_chunks=neighbors)
@@ -189,6 +197,8 @@ class CodebaseRetriever:
             no_relevant_code=not assembled,
             counts={
                 "candidates": len(model_candidates), "ranked": len(ranked),
+                "relevant": len(relevant), "support_candidates": support_candidates,
+                "support_relevant": len(neighbors),
                 "primary": len(top_chunks),
                 "supporting": sum(bool(c.get("is_context_expansion")) for c in assembled),
                 "final": len(assembled),
