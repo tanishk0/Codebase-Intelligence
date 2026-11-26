@@ -661,6 +661,7 @@ def chat_with_repo(req: ChatRequest, _auth: AuthContext = Depends(require_auth))
             "conversation_id": turn.conversation_id,
             "cited_chunk_ids": turn.cited_chunk_ids,
             "chunks": _format_retrieved_chunks(turn.retrieval.chunks),
+            "retrieval_counts": turn.retrieval.counts,
             "timings_ms": turn.timings_ms,
         }
     except HTTPException:
@@ -710,6 +711,7 @@ def chat_with_repo_stream(req: ChatRequest, _auth: AuthContext = Depends(require
                         "target_symbol": plan.target_symbol,
                         "target_file": plan.target_file,
                         "chunks": _format_retrieved_chunks(retrieval.chunks),
+                        "retrieval_counts": retrieval.counts,
                     }
                     yield f"data: {json.dumps(payload)}\n\n"
                 else:
