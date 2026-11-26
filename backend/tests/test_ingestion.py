@@ -141,7 +141,7 @@ class TestBackgroundReindexJobFlow(unittest.IsolatedAsyncioTestCase):
 
         mock_store_cls.return_value.get_repository.return_value = {"owner_id": "user-1"}
 
-        def slow_ingest(_url: str, _branch: str, _llm: bool, _owner: str) -> dict:
+        def slow_ingest(_url: str, _branch: str, _llm: bool, _owner: str, *, job=None) -> dict:
             import time
             time.sleep(0.05)
             return {
@@ -156,6 +156,8 @@ class TestBackgroundReindexJobFlow(unittest.IsolatedAsyncioTestCase):
         job_store = MagicMock()
         job_record = {
             "id": "job-456",
+            "worker_id": "worker-1",
+            "attempt": 1,
             "repo_id": "repo-2",
             "repo_url": "https://github.com/org/repo2",
             "branch": "dev",
@@ -171,6 +173,9 @@ class TestBackgroundReindexJobFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job_store.succeed.call_args.args[0], "job-456")
         self.assertEqual(job_store.succeed.call_args.kwargs["stats"]["changed_files"], 1)
         self.assertEqual(mock_exec.call_args.args[-1], "user-1")
+        self.assertEqual(mock_exec.call_args.kwargs["job"], job_record)
+        self.assertEqual(job_store.succeed.call_args.kwargs["worker_id"], "worker-1")
+        self.assertEqual(job_store.succeed.call_args.kwargs["attempt"], 1)
 
 
 class TestGoogleAuthEndpoints(unittest.TestCase):
