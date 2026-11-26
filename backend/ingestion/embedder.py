@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import hashlib
 import threading
 import time
 from typing import Callable, Iterator, Literal
@@ -37,6 +38,7 @@ class RateLimiter:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         reserved_interactive_rpm: int = 0,
+        shared_key: str | None = None,
     ) -> None:
         self.min_interval = 60.0 / requests_per_minute if requests_per_minute > 0 else 0.0
         bg_rpm = max(1, requests_per_minute - reserved_interactive_rpm) if requests_per_minute > 0 else 0
@@ -44,16 +46,35 @@ class RateLimiter:
         self._clock = clock
         self._sleep = sleep
         self._last_dispatched = float("-inf")
+        self._last_background = float("-inf")
+        self.shared_key = shared_key
         self._lock = threading.Lock()
 
     def wait(self, priority: Literal["interactive", "background"] = "interactive") -> None:
-        interval = self.background_interval if priority == "background" else self.min_interval
-        with self._lock:
-            now = self._clock()
-            scheduled_at = max(now, self._last_dispatched + interval)
-            wait_seconds = max(0.0, scheduled_at - now)
-            self._last_dispatched = scheduled_at
-        if wait_seconds > 0:
+        while True:
+            if self.shared_key:
+                # The database coordinates the same provider budget across processes/hosts.
+                from ingestion.vector_store import shared_supabase_client
+                wait_seconds = float(shared_supabase_client().rpc("try_nvidia_request", {
+                    "p_key": self.shared_key, "p_interval": self.min_interval,
+                    "p_background_interval": self.background_interval,
+                    "p_background": priority == "background",
+                }).execute().data)
+            else:
+                with self._lock:
+                    now = self._clock()
+                    ready = self._last_dispatched + self.min_interval
+                    if priority == "background":
+                        ready = max(ready, self._last_background + self.background_interval)
+                    wait_seconds = max(0.0, ready - now)
+                    if wait_seconds <= 1e-9:
+                        self._last_dispatched = now
+                        if priority == "background":
+                            self._last_background = now
+                        return
+            if wait_seconds <= 0:
+                return
+            # Waiting callers never reserve future slots ahead of interactive traffic.
             self._sleep(wait_seconds)
 
 
@@ -75,7 +96,10 @@ def shared_rate_limiter(
                 if reserved_interactive_rpm is not None
                 else settings.NVIDIA_INTERACTIVE_RESERVED_RPM
             )
-            limiter = RateLimiter(requests_per_minute, reserved_interactive_rpm=reserved)
+            shared_key = hashlib.sha256(settings.NVIDIA_API_KEY.encode()).hexdigest() if (
+                settings.SUPABASE_URL and settings.SUPABASE_KEY and settings.NVIDIA_API_KEY
+            ) else None
+            limiter = RateLimiter(requests_per_minute, reserved_interactive_rpm=reserved, shared_key=shared_key)
             _SHARED_LIMITERS[name] = limiter
         return limiter
 
