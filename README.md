@@ -7,7 +7,7 @@ Arcline indexes a GitHub repository and answers questions about its code with fi
 Requirements: Python 3.11+, uv, Node.js/npm, Git, a Supabase project running Postgres 15+, and NVIDIA API access to the configured embedding, reranking, and chat models.
 
 1. Copy `.env.example` to `.env` at the repository root and fill in the credentials. `SUPABASE_KEY` must be a backend secret/service-role key. `SUPABASE_ANON_KEY` is a separate public publishable/anon key used for sign-in.
-2. For a new database, run `backend/supabase_schema.sql` in Supabase's SQL Editor. For an existing database, run `backend/migrations/001_workspace_ownership.sql` followed by `backend/migrations/002_index_reliability.sql` before starting this version.
+2. For a new database, run `backend/supabase_schema.sql` in Supabase's SQL Editor. For an existing database, run `backend/migrations/001_workspace_ownership.sql` then `backend/migrations/002_index_reliability.sql` and `backend/migrations/003_failed_ingestion_cleanup.sql` before starting this version.
 3. Enable Google in Supabase Authentication providers, configure its Google OAuth credentials, and allow `http://localhost:5173/workspace` as a redirect URL. Add your production `/workspace` URL when deploying.
 4. Install and start the backend:
 
@@ -41,7 +41,9 @@ The special `local` repository indexes only this checkout's `backend/` directory
 
 ## Workspace access and migration
 
-All repository, conversation, message, job, ingestion, and chat API routes require a verified Supabase Bearer token. The API checks repository ownership, and users can independently index the same repository URL. Each user currently has one index per URL; choosing another branch updates that index.
+All repository, conversation, message, job, ingestion, and chat API routes require a verified Supabase Bearer token. The API checks repository ownership, and users can independently index the same repository URL. Pending repositories appear in the workspace only after a nonempty index is published. A terminal failure deletes the empty repository and staging chunks, while retaining the failed job and its owner so the original error remains available. An existing working index survives a failed reindex.
+
+Each user currently has one index per URL; choosing another branch updates that index.
 
 Browser clients use Supabase for authentication only. Database tables and application RPCs are restricted to the backend service role by the schema/migration.
 
