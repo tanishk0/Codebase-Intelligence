@@ -16,6 +16,7 @@ class RetrievalResult:
     repo_summary: str = ""
     no_relevant_code: bool = False
     timings_ms: dict[str, float] = field(default_factory=dict)
+    counts: dict[str, int] = field(default_factory=dict)
 
     @property
     def cited_chunk_ids(self) -> list[int]:
@@ -150,11 +151,12 @@ class CodebaseRetriever:
         if len(model_candidates) > 1000:
             raise RuntimeError("Too many retrieval candidates for the reranking model. Reduce RETRIEVAL_CANDIDATE_POOL.")
         t_rerank_start = time.perf_counter()
-        top_chunks = self.model_reranker.rerank(
+        ranked = self.model_reranker.rerank(
             plan.standalone_query,
             model_candidates,
-            top_k=settings.RETRIEVAL_TOP_K,
+            top_k=len(model_candidates),
         )
+        top_chunks = self.assembler.select_primary(ranked, settings.RETRIEVAL_TOP_K)
         t_rerank = (time.perf_counter() - t_rerank_start) * 1000.0
 
         # 4. Expand context with enclosing class headers, file preambles, and 1-hop dependency neighbors (capped at 4)
@@ -173,7 +175,7 @@ class CodebaseRetriever:
                 file_paths=matched_files,
                 parent_classes=matched_classes,
                 dependency_symbols=dep_symbols,
-                max_dependency_chunks=4,
+                max_dependency_chunks=settings.RETRIEVAL_MAX_SUPPORTING_CHUNKS,
             )
 
         # 5. Merge overlapping spans and enforce token budget
@@ -184,7 +186,13 @@ class CodebaseRetriever:
             plan=plan,
             chunks=assembled,
             repo_summary=repo_summary,
-            no_relevant_code=not top_chunks,
+            no_relevant_code=not assembled,
+            counts={
+                "candidates": len(model_candidates), "ranked": len(ranked),
+                "primary": len(top_chunks),
+                "supporting": sum(bool(c.get("is_context_expansion")) for c in assembled),
+                "final": len(assembled),
+            },
             timings_ms={
                 "route_ms": round(t_route, 1),
                 "embed_ms": round(t_embed, 1),
