@@ -157,239 +157,161 @@ class TestNvidiaEmbedder(unittest.TestCase):
         limiter.wait(priority="interactive")  # waits 1.5s -> t=103.5
         self.assertEqual(sleeps, [2.0, 1.5])
 
+    def test_waiting_background_does_not_reserve_the_next_interactive_slot(self):
+        now = [100.0]
+        interactive = []
+        limiter = None
+        def sleep(delay):
+            end = now[0] + delay
+            if not interactive:
+                now[0] += 1.5
+                limiter.wait("interactive")
+                interactive.append(now[0])
+            now[0] = max(now[0], end)
+        limiter = RateLimiter(40, reserved_interactive_rpm=10, clock=lambda: now[0], sleep=sleep)
+        limiter.wait("background")
+        limiter.wait("background")
+        self.assertEqual(interactive, [101.5])
+        self.assertGreater(now[0], interactive[0])
+
+    @patch("ingestion.vector_store.shared_supabase_client")
+    def test_shared_limiter_uses_database_budget(self, client):
+        client.return_value.rpc.return_value.execute.side_effect = [MagicMock(data=2.0), MagicMock(data=0.0)]
+        sleeps = []
+        RateLimiter(30, shared_key="provider-key-hash", sleep=sleeps.append).wait("background")
+        self.assertEqual(sleeps, [2.0])
+        self.assertEqual(client.return_value.rpc.call_count, 2)
+
 
 class TestSupabaseVectorStore(unittest.TestCase):
-    def setUp(self) -> None:
+    def setUp(self):
         self.client = MagicMock()
-        self.repo_table = MagicMock()
-        self.chunks_table = MagicMock()
-        self.client.table.side_effect = lambda name: self.repo_table if name == "repositories" else self.chunks_table
-        self.repo_table.upsert.return_value.execute.return_value.data = [{"id": "repo-1"}]
-        self.store = SupabaseVectorStore(batch_size=2, client=self.client)
+        self.client.rpc.side_effect = lambda name, args: MagicMock(**{"execute.return_value.data": 2 if name == "copy_chunks_to_run" else True})
+        self.store = SupabaseVectorStore(client=self.client, batch_size=3)
+        self.store.get_or_create_repository = MagicMock(return_value="repo-1")
+        self.store.get_repository = MagicMock(return_value={})
+        self.embedder = MagicMock(model="test-model", dimensions=2, batch_size=2)
+        self.embedder.iter_embedded_chunks.side_effect = lambda cs: (
+            [EmbeddedChunk(c, [0.1, 0.2]) for c in cs[i:i + 2]] for i in range(0, len(cs), 2)
+        )
 
-    def _embedder_yielding(self, batches: list[list[EmbeddedChunk]] | Exception, dims: int = 2) -> MagicMock:
-        embedder = MagicMock()
-        embedder.model = "test-model"
-        embedder.dimensions = dims
-        embedder.batch_size = 32
+    def rpc_calls(self, name):
+        return [c.args[1] for c in self.client.rpc.call_args_list if c.args[0] == name]
 
-        def gen(_chunks):
-            if isinstance(batches, Exception):
-                raise batches
-            for b in batches:
-                if isinstance(b, Exception):
-                    raise b
-                yield b
+    def index(self, chunks, **kwargs):
+        return self.store.index_chunks("https://github.com/org/repo", chunks, self.embedder,
+                                       include_summaries=False, **kwargs)
 
-        embedder.iter_embedded_chunks.side_effect = gen
-        return embedder
+    def previous(self, sources):
+        from ingestion.chunker import TreeSitterChunker
+        from ingestion.dependency import DependencyAnalyzer
+        loaded = [LoadedFile(p, code, ".py", len(code)) for p, code in sources.items()]
+        chunks = TreeSitterChunker().chunk_all(loaded)
+        DependencyAnalyzer().analyze(chunks, files=loaded)
+        self.store.get_repository.return_value = {
+            "active_run_id": "old", "embed_model": "test-model", "embedding_dim": 2,
+            "pipeline_version": self.store.pipeline_version("test-model", 2),
+            "file_hashes": {f.file_path: f.content_hash for f in loaded},
+            "file_edges": self.store._file_edge_signatures(chunks),
+        }
 
-    @staticmethod
-    def _ec(name: str) -> EmbeddedChunk:
-        return EmbeddedChunk(CodeChunk(name, "code", 1, 2, "function"), [0.1, 0.2])
+    def test_full_build_batches_database_writes_independently_of_embeddings(self):
+        chunks = [CodeChunk("a.py", "x", i, i, "text") for i in range(1, 9)]
+        self.index(chunks)
+        writes = self.client.table.return_value.insert.call_args_list
+        self.assertEqual([len(c.args[0]) for c in writes], [3, 3, 2])
+        publish = self.rpc_calls("publish_index_run")[0]
+        self.assertEqual(publish["p_metadata"]["chunk_count"], 8)
+        self.assertIsNone(publish["p_expected_run_id"])
+        self.assertEqual({r["run_id"] for c in writes for r in c.args[0]}, {publish["p_run_id"]})
 
-    def test_index_chunks_activates_run_then_cleans_stale_runs(self) -> None:
-        embedder = self._embedder_yielding([[self._ec("a.py"), self._ec("b.py")], [self._ec("c.py")]])
-
-        repo_id = self.store.index_chunks("https://github.com/org/repo/", chunks=[], embedder=embedder)
-
-        self.assertEqual(repo_id, "repo-1")
-        # Repo upsert must NOT touch active_run_id (old index keeps serving during re-index)
-        upsert_payload = self.repo_table.upsert.call_args.args[0]
-        self.assertNotIn("active_run_id", upsert_payload)
-        self.assertEqual(upsert_payload["repo_url"], "https://github.com/org/repo")
-
-        # All inserted rows share one run_id
-        inserted_rows = [row for call in self.chunks_table.insert.call_args_list for row in call.args[0]]
-        self.assertEqual(len(inserted_rows), 3)
-        run_ids = {row["run_id"] for row in inserted_rows}
-        self.assertEqual(len(run_ids), 1)
-        run_id = run_ids.pop()
-
-        # Activation flips the pointer to that run with metadata
-        update_payload = self.repo_table.update.call_args.args[0]
-        self.assertEqual(update_payload["active_run_id"], run_id)
-        self.assertEqual(update_payload["chunk_count"], 3)
-        self.assertEqual(update_payload["embed_model"], "test-model")
-
-        # Stale runs deleted afterwards (repo_id match, run_id != new run)
-        delete_chain = self.chunks_table.delete.return_value.eq.return_value
-        delete_chain.neq.assert_called_once_with("run_id", run_id)
-
-    def test_failed_index_cleans_partial_run_and_never_activates(self) -> None:
-        embedder = self._embedder_yielding([[self._ec("a.py")], EmbeddingError("rate limited")])
-
+    def test_failure_after_first_write_keeps_the_live_run_untouched(self):
+        self.store.get_repository.return_value = {"active_run_id": "old"}
+        def failing(cs):
+            yield [EmbeddedChunk(c, [0.1, 0.2]) for c in cs[:3]]
+            raise EmbeddingError("service down")
+        self.embedder.iter_embedded_chunks.side_effect = failing
         with self.assertRaises(EmbeddingError):
-            self.store.index_chunks("https://github.com/org/repo", chunks=[], embedder=embedder)
+            self.index([CodeChunk("a.py", "x", i, i, "text") for i in range(1, 5)])
+        self.assertFalse(self.rpc_calls("publish_index_run"))
+        discarded = self.rpc_calls("discard_index_run")
+        self.assertEqual(len(discarded), 1)
+        self.assertNotEqual(discarded[0]["p_run_id"], "old")
+        self.client.table.return_value.delete.assert_not_called()
 
-        self.repo_table.update.assert_not_called()
-        run_id = self.chunks_table.insert.call_args.args[0][0]["run_id"]
-        # Partial run removed: delete().eq(repo_id).eq(run_id)
-        self.chunks_table.delete.return_value.eq.return_value.eq.assert_called_once_with("run_id", run_id)
-        self.chunks_table.delete.return_value.eq.return_value.neq.assert_not_called()
+    def test_conflicting_publication_discards_only_its_staging_run(self):
+        self.store.get_repository.return_value = {"active_run_id": "old"}
+        self.client.rpc.side_effect = lambda name, args: MagicMock(**{"execute.return_value.data": name != "publish_index_run"})
+        with self.assertRaisesRegex(RuntimeError, "claim changed"):
+            self.index([CodeChunk("a.py", "x", 1, 1, "text")])
+        publish = self.rpc_calls("publish_index_run")[0]
+        self.assertEqual(publish["p_expected_run_id"], "old")
+        self.assertEqual(self.rpc_calls("discard_index_run"), [{"p_repo_id": "repo-1", "p_run_id": publish["p_run_id"]}])
 
-    def test_dimension_mismatch_aborts(self) -> None:
-        embedder = self._embedder_yielding([[self._ec("a.py")]], dims=1024)
-        with self.assertRaises(ValueError):
-            self.store.index_chunks("https://github.com/org/repo", chunks=[], embedder=embedder)
-        self.repo_table.update.assert_not_called()
+    def test_successful_rebuild_only_cleans_its_known_predecessor(self):
+        self.store.get_repository.return_value = {"active_run_id": "old"}
+        claim = {"id": "job", "worker_id": "worker", "attempt": 2}
+        self.index([CodeChunk("a.py", "x", 1, 1, "text")], job_claim=claim)
+        self.assertEqual(self.rpc_calls("discard_index_run"), [{"p_repo_id": "repo-1", "p_run_id": "old"}])
+        publish = self.rpc_calls("publish_index_run")[0]
+        self.assertEqual((publish["p_job_id"], publish["p_worker_id"], publish["p_attempt"]), ("job", "worker", 2))
 
-    def test_hybrid_search_fuses_independent_vector_and_bm25_results(self) -> None:
-        vector_result = MagicMock()
-        vector_result.execute.return_value.data = [{"id": 1, "file_path": "a.py", "similarity": 0.88}]
-        bm25_result = MagicMock()
-        bm25_result.execute.return_value.data = [{"id": 2, "file_path": "b.py", "bm25_score": 4.2}]
-        self.client.rpc.side_effect = [vector_result, bm25_result]
-        results = self.store.hybrid_search(
-            [0.1, 0.2],
-            query_text="how does TreeSitterChunker work?",
-            repo_id="repo-1",
-            match_count=5,
-        )
-        self.assertEqual([r["id"] for r in results], [1, 2])
-        self.client.rpc.assert_has_calls([
-            call(
-            "semantic_search_code_chunks",
-            {
-                "query_embedding": [0.1, 0.2],
-                "match_repo_id": "repo-1",
-                "match_count": 5,
-            }),
-            call(
-                "bm25_search_code_chunks",
-                {
-                    "query_text": "how does TreeSitterChunker work? tree sitter chunker",
-                    "match_repo_id": "repo-1",
-                    "match_count": 5,
-                },
-            ),
-        ])
-
-    def test_incremental_sync_skips_unchanged_and_reembeds_only_changed_files(self) -> None:
-        unchanged_file = LoadedFile("a.py", "def a(): return 1\n", ".py", 18)
-        changed_file = LoadedFile("b.py", "def b(): return 22\n", ".py", 19)
-
-        self.repo_table.select.return_value.eq.return_value.execute.return_value.data = [
-            {
-                "id": "repo-1",
-                "active_run_id": "run-existing",
-                "embed_model": "test-model",
-                "embedding_dim": 2,
-                "file_hashes": {
-                    "a.py": unchanged_file.content_hash,
-                    "b.py": "old-hash-for-b",
-                    "deleted.py": "old-hash-for-deleted",
-                },
-            }
-        ]
-
-        embedded_inputs: list[list[str]] = []
-        embedder = MagicMock()
-        embedder.model = "test-model"
-        embedder.dimensions = 2
-        embedder.batch_size = 32
-
-        def fake_iter(chunks_to_embed):
-            embedded_inputs.append([c.file_path for c in chunks_to_embed])
-            yield [EmbeddedChunk(c, [0.1, 0.2]) for c in chunks_to_embed]
-
-        embedder.iter_embedded_chunks.side_effect = fake_iter
-
-        chunks = [
-            CodeChunk("a.py", "def a(): return 1", 1, 1, "function", symbol_name="a"),
-            CodeChunk("b.py", "def b(): return 22", 1, 1, "function", symbol_name="b"),
-        ]
-        self.store.index_chunks(
-            "https://github.com/org/repo",
-            chunks=chunks,
-            embedder=embedder,
-            files=[unchanged_file, changed_file],
-            include_summaries=True,
-        )
-
-        # Only b.py (its AST chunk + its file_summary) was sent to the embedder; a.py was skipped!
-        self.assertEqual(embedded_inputs, [["b.py", "b.py"]])
-        self.assertEqual(self.store.last_sync_stats["changed_files"], 1)
-        self.assertEqual(self.store.last_sync_stats["unchanged_files"], 1)
+    def test_incremental_copy_is_private_and_embeds_only_changed_files(self):
+        from ingestion.chunker import TreeSitterChunker
+        self.previous({"a.py": "def a(): return 1", "b.py": "def b(): return 1", "deleted.py": "x=1"})
+        files = [LoadedFile("a.py", "def a(): return 1", ".py", 17), LoadedFile("b.py", "def b(): return 2", ".py", 17)]
+        self.index(TreeSitterChunker().chunk_all(files), files=files)
+        copy = self.rpc_calls("copy_chunks_to_run")[0]
+        self.assertEqual(copy["p_file_paths"], ["a.py"])
+        self.assertNotEqual(copy["p_target_run"], copy["p_source_run"])
+        inputs = self.embedder.iter_embedded_chunks.call_args.args[0]
+        self.assertEqual({c.file_path for c in inputs}, {"b.py"})
         self.assertEqual(self.store.last_sync_stats["deleted_files"], 1)
-        self.assertEqual(self.store.last_sync_stats["reused_chunks"], 2)
-        self.assertEqual(self.store.last_sync_stats["embedded_chunks"], 2)
+        self.assertEqual(self.rpc_calls("publish_index_run")[0]["p_metadata"]["chunk_count"], 3)
+        self.assertFalse(self.rpc_calls("replace_file_chunks"))
 
-        # Verify in-place file-level swap: one atomic RPC for b.py + deleted.py, a.py untouched
-        self.assertEqual(self.client.rpc.call_count, 1)
-        rpc_name, rpc_params = self.client.rpc.call_args.args
-        self.assertEqual(rpc_name, "replace_file_chunks")
-        self.assertEqual(rpc_params["p_run_id"], "run-existing")
-        self.assertEqual(rpc_params["p_file_paths"], ["b.py", "deleted.py"])
-        self.assertEqual({row["file_path"] for row in rpc_params["p_rows"]}, {"b.py"})
-        self.assertEqual(len(rpc_params["p_rows"]), 2)
+    def test_new_incoming_dependency_invalidates_a_previously_isolated_file(self):
+        from ingestion.chunker import TreeSitterChunker
+        self.previous({"a.py": "def target(): return 1", "b.py": "def caller(): return 0"})
+        self.store.get_repository.return_value["file_edges"].pop("a.py")
+        files = [LoadedFile("a.py", "def target(): return 1", ".py", 21),
+                 LoadedFile("b.py", "from a import target\ndef caller(): return target()", ".py", 49)]
+        self.index(TreeSitterChunker().chunk_all(files), files=files)
+        self.assertEqual({c.file_path for c in self.embedder.iter_embedded_chunks.call_args.args[0]}, {"a.py", "b.py"})
 
-        # No direct delete/insert on code_chunks: the swap happens inside the transaction
-        self.chunks_table.delete.assert_not_called()
-        self.chunks_table.insert.assert_not_called()
-        self.assertEqual(self.repo_table.update.call_args.args[0]["chunk_count"], 4)
+    def test_fingerprint_preserves_which_function_owns_an_edge(self):
+        before = [CodeChunk("a.py", "", 1, 1, "function", symbol_name="a", called_by=["first"]),
+                  CodeChunk("a.py", "", 2, 2, "function", symbol_name="b", called_by=["second"])]
+        after = [CodeChunk("a.py", "", 1, 1, "function", symbol_name="a", called_by=["second"]),
+                 CodeChunk("a.py", "", 2, 2, "function", symbol_name="b", called_by=["first"])]
+        self.assertNotEqual(self.store._file_edge_signatures(before), self.store._file_edge_signatures(after))
 
-    def test_incremental_sync_streams_large_diffs_in_bounded_groups(self) -> None:
-        files = [LoadedFile(f"f{i}.py", f"def f{i}(): return {i}\n", ".py", 20) for i in range(6)]
-        self.repo_table.select.return_value.eq.return_value.execute.return_value.data = [
-            {
-                "id": "repo-1",
-                "active_run_id": "run-existing",
-                "embed_model": "test-model",
-                "embedding_dim": 2,
-                # f0 unchanged, f1..f5 changed
-                "file_hashes": {f.file_path: (f.content_hash if i == 0 else "old") for i, f in enumerate(files)},
-            }
-        ]
-        embedder = MagicMock()
-        embedder.model = "test-model"
-        embedder.dimensions = 2
-        embedder.batch_size = 1  # group limit = 2 chunks
-        embedder.iter_embedded_chunks.side_effect = lambda cs: iter([[EmbeddedChunk(c, [0.1, 0.2]) for c in cs]])
-        chunks = [CodeChunk(f.file_path, f.content, 1, 1, "function", symbol_name=f"f{i}") for i, f in enumerate(files)]
+    def test_one_large_file_never_exceeds_database_batch_size(self):
+        self.index([CodeChunk("large.py", "x", i, i, "text") for i in range(1, 201)])
+        sizes = [len(c.args[0]) for c in self.client.table.return_value.insert.call_args_list]
+        self.assertEqual(sum(sizes), 200)
+        self.assertLessEqual(max(sizes), self.store.batch_size)
 
-        self.store.index_chunks(
-            "https://github.com/org/repo", chunks=chunks, embedder=embedder, files=files, include_summaries=False
-        )
+    def test_unchanged_index_avoids_embedding_calls(self):
+        from ingestion.chunker import TreeSitterChunker
+        self.previous({"a.py": "x=1"})
+        files = [LoadedFile("a.py", "x=1", ".py", 3)]
+        self.index(TreeSitterChunker().chunk_all(files), files=files)
+        self.embedder.iter_embedded_chunks.assert_not_called()
+        self.assertEqual(self.store.last_sync_stats["mode"], "noop")
 
-        groups = [c.args[1]["p_file_paths"] for c in self.client.rpc.call_args_list]
-        self.assertEqual(groups, [["f1.py", "f2.py"], ["f3.py", "f4.py"], ["f5.py"]])
-        self.assertTrue(all(len(c.args[1]["p_rows"]) <= 2 for c in self.client.rpc.call_args_list))
+    def test_dimension_mismatch_discards_staging(self):
+        self.embedder.iter_embedded_chunks.side_effect = lambda cs: iter([[EmbeddedChunk(cs[0], [1])]])
+        with self.assertRaisesRegex(ValueError, "dimension mismatch"):
+            self.index([CodeChunk("a.py", "x", 1, 1, "text")])
+        self.assertFalse(self.rpc_calls("publish_index_run"))
 
-    def test_incremental_sync_embedding_failure_leaves_live_index_untouched(self) -> None:
-        unchanged_file = LoadedFile("a.py", "def a(): return 1\n", ".py", 18)
-        changed_file = LoadedFile("b.py", "def b(): return 22\n", ".py", 19)
-
-        self.repo_table.select.return_value.eq.return_value.execute.return_value.data = [
-            {
-                "id": "repo-1",
-                "active_run_id": "run-existing",
-                "embed_model": "test-model",
-                "embedding_dim": 2,
-                "file_hashes": {
-                    "a.py": unchanged_file.content_hash,
-                    "b.py": "old-hash-for-b",
-                },
-            }
-        ]
-        embedder = self._embedder_yielding(EmbeddingError("NVIDIA API down"))
-        chunks = [
-            CodeChunk("a.py", "def a(): return 1", 1, 1, "function", symbol_name="a"),
-            CodeChunk("b.py", "def b(): return 22", 1, 1, "function", symbol_name="b"),
-        ]
-        with self.assertRaises(EmbeddingError):
-            self.store.index_chunks(
-                "https://github.com/org/repo",
-                chunks=chunks,
-                embedder=embedder,
-                files=[unchanged_file, changed_file],
-            )
-
-        # Embedding runs before the swap RPC, so the live index was never touched
-        self.client.rpc.assert_not_called()
-        self.chunks_table.delete.assert_not_called()
-        self.chunks_table.insert.assert_not_called()
-        self.repo_table.update.assert_not_called()
+    def test_hybrid_search_fuses_independent_results(self):
+        self.client.rpc.side_effect = lambda name, args: MagicMock(**{"execute.return_value.data": [
+            {"id": 1, "similarity": .9}, {"id": 2, "similarity": .8}
+        ] if name == "semantic_search_code_chunks" else [{"id": 2, "bm25_score": 3}]})
+        rows = self.store.hybrid_search([0.1, 0.2], "query", "repo-1")
+        self.assertEqual([r["id"] for r in rows], [2, 1])
 
 
 if __name__ == "__main__":
