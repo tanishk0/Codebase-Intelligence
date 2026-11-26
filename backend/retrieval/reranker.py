@@ -1,4 +1,5 @@
 from collections import defaultdict
+import math
 import time
 from typing import Any, Callable
 import httpx
@@ -42,6 +43,21 @@ class NvidiaCrossEncoderReranker:
             self.rate_limiter = RateLimiter(requests_per_minute or 0, sleep=sleep)
 
     @staticmethod
+    def probability(logit: float) -> float:
+        return 1 / (1 + math.exp(-logit)) if logit >= 0 else math.exp(logit) / (1 + math.exp(logit))
+
+    @classmethod
+    def relevant(cls, chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        result = []
+        for chunk in chunks:
+            score = chunk.get("rerank_relevance")
+            if score is None and chunk.get("rerank_score") is not None:
+                score = cls.probability(float(chunk["rerank_score"]))
+            if score is not None and math.isfinite(float(score)) and float(score) >= settings.RETRIEVAL_MIN_RELEVANCE:
+                result.append(chunk)
+        return result
+
+    @staticmethod
     def _passage(chunk: dict[str, Any]) -> str:
         return "\n".join(
             part for part in (
@@ -76,7 +92,7 @@ class NvidiaCrossEncoderReranker:
                 return [item for item in value if isinstance(item, dict)]
         raise RerankerServiceError("The AI reranking service returned an unexpected response.")
 
-    def rerank(self, query: str, candidates: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]]:
+    def rerank(self, query: str, candidates: list[dict[str, Any]], top_k: int | None = None) -> list[dict[str, Any]]:
         if not candidates:
             return []
 
@@ -111,14 +127,20 @@ class NvidiaCrossEncoderReranker:
                 "The AI reranking service is unavailable. Please try again in a moment."
             ) from exc
 
-        scored: list[tuple[float, int]] = []
+        scored: list[tuple[float, int, float]] = []
         for item in rankings:
             index = item.get("index")
             score = item.get("logit", item.get("relevance_score", item.get("score")))
             if not isinstance(index, int) or not (0 <= index < len(candidates)):
                 continue
             try:
-                scored.append((float(score), index))
+                score = float(score)
+                if not math.isfinite(score):
+                    continue
+                normalized = score if "logit" not in item and "relevance_score" in item else self.probability(score)
+                if not 0 <= normalized <= 1:
+                    continue
+                scored.append((score, index, normalized))
             except (TypeError, ValueError):
                 continue
         if not scored:
@@ -127,15 +149,16 @@ class NvidiaCrossEncoderReranker:
         scored.sort(reverse=True)
         ranked: list[dict[str, Any]] = []
         seen: set[int] = set()
-        for score, index in scored:
+        for score, index, normalized in scored:
             if index in seen:
                 continue
             seen.add(index)
             item = dict(candidates[index])
             item["rerank_score"] = score
             item["model_rerank_score"] = score
+            item["rerank_relevance"] = normalized
             ranked.append(item)
-            if len(ranked) >= top_k:
+            if top_k is not None and len(ranked) >= top_k:
                 break
         return ranked
 
@@ -210,7 +233,7 @@ class ContextAssembler:
         # Include the citation/fence wrapper in the approximate character budget.
         return len(str(chunk.get("content") or "")) + len(str(chunk.get("file_path") or "")) + 64
 
-    def _select(self, chunks: list[dict[str, Any]], limit: int,
+    def _select(self, chunks: list[dict[str, Any]], limit: int | None,
                 initial: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
         selected = list(initial or [])
         used = sum(self._cost(c) for c in selected)
@@ -218,10 +241,10 @@ class ContextAssembler:
         for chunk in selected:
             per_file[str(chunk.get("file_path") or "")] += 1
         for chunk in chunks:
-            if len(selected) >= limit:
+            if limit is not None and len(selected) >= limit:
                 break
             path = str(chunk.get("file_path") or "")
-            if per_file[path] >= settings.RETRIEVAL_MAX_CHUNKS_PER_FILE:
+            if settings.RETRIEVAL_MAX_CHUNKS_PER_FILE is not None and per_file[path] >= settings.RETRIEVAL_MAX_CHUNKS_PER_FILE:
                 continue
             if not str(chunk.get("content") or "").strip():
                 continue
@@ -240,9 +263,11 @@ class ContextAssembler:
             used += cost
         return selected
 
-    def select_primary(self, ranked: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]]:
-        merged = self.merge_adjacent_chunks(NvidiaCrossEncoderReranker.deduplicate(ranked))
-        return self._select(merged, min(top_k, self.max_chunks))
+    def select_primary(self, ranked: list[dict[str, Any]], top_k: int | None = None) -> list[dict[str, Any]]:
+        relevant = NvidiaCrossEncoderReranker.relevant(ranked)
+        merged = self.merge_adjacent_chunks(NvidiaCrossEncoderReranker.deduplicate(relevant))
+        ceilings = [n for n in (top_k, self.max_chunks) if n is not None]
+        return self._select(merged, min(ceilings) if ceilings else None)
 
     def assemble(
         self,
@@ -257,7 +282,7 @@ class ContextAssembler:
         classes = {(c.get("file_path"), c.get("parent_class")) for c in primary
                    if c.get("node_type") == "method" and c.get("parent_class")}
         supporting = []
-        for neighbor in NvidiaCrossEncoderReranker.deduplicate(neighbor_chunks or []):
+        for neighbor in NvidiaCrossEncoderReranker.deduplicate(NvidiaCrossEncoderReranker.relevant(neighbor_chunks or [])):
             kind = neighbor.get("node_type")
             if neighbor.get("is_dependency_neighbor"):
                 pass
@@ -270,5 +295,8 @@ class ContextAssembler:
             supporting.append({**neighbor, "is_context_expansion": True})
         supporting.sort(key=lambda c: 0 if c.get("node_type") == "class_header" else
                         1 if c.get("is_dependency_neighbor") else 2)
-        limit = min(self.max_chunks, len(primary) + settings.RETRIEVAL_MAX_SUPPORTING_CHUNKS)
+        ceilings = [self.max_chunks] if self.max_chunks is not None else []
+        if settings.RETRIEVAL_MAX_SUPPORTING_CHUNKS is not None:
+            ceilings.append(len(primary) + settings.RETRIEVAL_MAX_SUPPORTING_CHUNKS)
+        limit = min(ceilings) if ceilings else None
         return self._select(supporting, limit, initial=primary)
