@@ -526,11 +526,11 @@ class TestDependencyAnalyzer(unittest.TestCase):
         # 3. Call graph disambiguation:
         # - `audit_log` resolved via inherited method on BaseService
         # - `verify_signature` resolved via imported file `backend/utils/crypto.py`
-        # - `unique_repo_func` resolved via repo-wide unique fallback
-        # - `common_helper` resolved to `backend/utils/crypto.py` (imported) and NOT `backend/other/ambiguous.py`
+        # - Unimported names are not guessed from repository-wide definitions
+        # - Importing one symbol does not import unrelated names from that module
         self.assertEqual(
             login_chunk.calls,
-            ["audit_log", "verify_signature", "unique_repo_func", "common_helper"],
+            ["audit_log", "verify_signature"],
         )
         self.assertIn("AuthService.login", verify_chunk.called_by)
         self.assertIn("AuthService.login", audit_chunk.called_by)
@@ -586,6 +586,27 @@ class TestDependencyAnalyzer(unittest.TestCase):
         self.assertEqual(load_user.inherits_from, ["BaseClient"])
         self.assertEqual(load_user.calls, ["fetchJson"])
         self.assertEqual(fetch_json.called_by, ["UserService.loadUser"])
+
+    def test_typescript_named_import_alias_preserves_call_edges(self):
+        files = [LoadedFile("a.ts", "export function target() { return 1; }", ".ts", 40),
+                 LoadedFile("b.ts", 'import { target as renamed } from "./a";\nexport function caller() { return renamed(); }', ".ts", 90)]
+        chunks = TreeSitterChunker().chunk_all(files)
+        DependencyAnalyzer().analyze(chunks, files=files)
+        self.assertEqual(next(c for c in chunks if c.symbol_name == "caller").calls, ["target"])
+        self.assertEqual(next(c for c in chunks if c.symbol_name == "target").called_by, ["caller"])
+
+    def test_unimported_definition_does_not_capture_a_builtin_call(self):
+        files = [LoadedFile("a.py", "def abs(x): return x + 1", ".py", 25),
+                 LoadedFile("b.py", "def caller(x): return abs(x)", ".py", 29)]
+        chunks = TreeSitterChunker().chunk_all(files)
+        DependencyAnalyzer().analyze(chunks, files=files)
+        self.assertEqual(next(c for c in chunks if c.symbol_name == "caller").calls, [])
+        self.assertEqual(next(c for c in chunks if c.symbol_name == "abs").called_by, [])
+
+    def test_top_level_callers_are_included_in_context_expansion(self):
+        self.assertEqual(CodebaseRetriever._extract_dependency_symbols([
+            {"symbol_name": "target", "node_type": "function", "called_by": ["caller"]}
+        ]), ["caller"])
 
     def test_one_hop_dependency_expansion_capped_at_four(self) -> None:
         primary_chunks = [
