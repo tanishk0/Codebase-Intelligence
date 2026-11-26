@@ -22,8 +22,6 @@ from ingestion.loader import LoadedFile, build_file_manifest
 from ingestion.summarizer import RepoSummarizer
 
 _BM25_TERM_RE = re.compile(r"[a-z0-9_]{2,}")
-# Incremental sync swaps changed files in groups of ~this many embedding batches.
-_REPLACE_GROUP_EMBED_BATCHES = 2
 _SHARED_CLIENTS: dict[tuple[str, str], Client] = {}
 
 
@@ -131,30 +129,17 @@ class SupabaseVectorStore:
         unchanged bytes of its own (another file renames a symbol it calls). Comparing these
         signatures is how an incremental run notices that kind of invalidation.
         """
-        edges: dict[str, dict[str, set[str]]] = {}
+        edges: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for chunk in chunks:
-            entry = edges.setdefault(
-                chunk.file_path,
-                {
-                    "imports": set(),
-                    "imported_by": set(),
-                    "calls": set(),
-                    "called_by": set(),
-                    "inherits_from": set(),
-                },
-            )
-            entry["imports"].update(chunk.imports)
-            entry["imported_by"].update(chunk.imported_by)
-            entry["calls"].update(chunk.calls)
-            entry["called_by"].update(chunk.called_by)
-            entry["inherits_from"].update(chunk.inherits_from)
-
+            edges[chunk.file_path].append({
+                "symbol": [chunk.node_type, chunk.parent_class, chunk.symbol_name, chunk.start_line, chunk.end_line],
+                **{key: sorted(getattr(chunk, key)) for key in
+                   ("imports", "imported_by", "calls", "called_by", "inherits_from")},
+            })
         return {
-            file_path: hashlib.sha256(
-                json.dumps({key: sorted(values) for key, values in entry.items()}, sort_keys=True).encode("utf-8")
-            ).hexdigest()[:16]
-            for file_path, entry in edges.items()
-            if entry["imports"] or entry["imported_by"] or entry["calls"] or entry["called_by"] or entry["inherits_from"]
+            path: hashlib.sha256(json.dumps(sorted(rows, key=lambda row: row["symbol"]),
+                                           sort_keys=True).encode()).hexdigest()[:16]
+            for path, rows in edges.items()
         }
 
     def _activate_run(
@@ -169,13 +154,9 @@ class SupabaseVectorStore:
         pipeline_version: str = "",
         file_edges: dict[str, str] | None = None,
         expected_run_id: str | None = None,
+        job_claim: dict[str, Any] | None = None,
     ) -> bool:
-        """Points the repository at `run_id` with a single-row UPDATE.
-
-        Passing `expected_run_id` makes it a compare-and-swap: the update only applies if the
-        repository still points at the run this job diffed against. A slow job can therefore
-        never publish an index built on stale input over a newer one.
-        """
+        """Publishes only if the source run and optional leased claim are still current."""
         payload: dict[str, Any] = {
             "active_run_id": run_id,
             "chunk_count": chunk_count,
@@ -193,19 +174,15 @@ class SupabaseVectorStore:
             payload["file_edges"] = file_edges
 
         self._repo_cache.pop(repo_id, None)
-        query = self.client.table("repositories").update(payload).eq("id", repo_id)
-        if expected_run_id is not None:
-            query = query.eq("active_run_id", expected_run_id)
-        res = query.execute()
-        if expected_run_id is not None:
-            return bool(res.data)
-        return True
-
-    def _delete_stale_runs(self, repo_id: str, keep_run_id: str) -> None:
-        self.client.table("code_chunks").delete().eq("repo_id", repo_id).neq("run_id", keep_run_id).execute()
+        claim = job_claim or {}
+        return bool(self.client.rpc("publish_index_run", {
+            "p_repo_id": repo_id, "p_run_id": run_id, "p_expected_run_id": expected_run_id,
+            "p_metadata": payload, "p_job_id": claim.get("id"),
+            "p_worker_id": claim.get("worker_id"), "p_attempt": claim.get("attempt"),
+        }).execute().data)
 
     def _delete_run(self, repo_id: str, run_id: str) -> None:
-        self.client.table("code_chunks").delete().eq("repo_id", repo_id).eq("run_id", run_id).execute()
+        self.client.rpc("discard_index_run", {"p_repo_id": repo_id, "p_run_id": run_id}).execute()
 
     # ---------- writes ----------
 
@@ -254,63 +231,6 @@ class SupabaseVectorStore:
             self.client.table("code_chunks").insert(rows[start : start + self.batch_size]).execute()
         return len(rows)
 
-    def _replace_file_group(
-        self,
-        repo_id: str,
-        run_id: str,
-        embedder: NvidiaEmbedder,
-        file_paths: list[str],
-        chunks: list[CodeChunk],
-    ) -> int:
-        """Embeds one small group of files, then swaps their rows in a single transaction."""
-        rows: list[dict[str, Any]] = []
-        if chunks:
-            for batch in embedder.iter_embedded_chunks(chunks):
-                self._check_dimensions(batch, embedder.dimensions)
-                rows.extend(self._chunk_row(item) for item in batch)
-
-        self.client.rpc(
-            "replace_file_chunks",
-            {
-                "p_repo_id": repo_id,
-                "p_run_id": run_id,
-                "p_file_paths": file_paths,
-                "p_rows": rows,
-            },
-        ).execute()
-        return len(rows)
-
-    def _replace_changed_files(
-        self,
-        repo_id: str,
-        run_id: str,
-        embedder: NvidiaEmbedder,
-        paths_to_replace: list[str],
-        chunks_by_file: dict[str, list[CodeChunk]],
-    ) -> int:
-        """Streams changed/deleted files through `_replace_file_group` in bounded groups.
-
-        Peak RAM is one group (~2 embedding batches) regardless of how large the diff is.
-        Each group is atomic, so a reader never sees a file with zero chunks. The manifest is
-        written only after every group succeeds, so if the job dies midway the next sync
-        re-processes those files, and re-running the swap is idempotent.
-        """
-        group_limit = max(1, embedder.batch_size * _REPLACE_GROUP_EMBED_BATCHES)
-        total = 0
-        group_paths: list[str] = []
-        group_chunks: list[CodeChunk] = []
-
-        for file_path in paths_to_replace:
-            group_paths.append(file_path)
-            group_chunks.extend(chunks_by_file.get(file_path, []))
-            if len(group_chunks) >= group_limit:
-                total += self._replace_file_group(repo_id, run_id, embedder, group_paths, group_chunks)
-                group_paths, group_chunks = [], []
-
-        if group_paths:
-            total += self._replace_file_group(repo_id, run_id, embedder, group_paths, group_chunks)
-        return total
-
     def index_chunks(
         self,
         repo_url: str,
@@ -324,179 +244,83 @@ class SupabaseVectorStore:
         summarizer: RepoSummarizer | None = None,
         llm_summaries: bool = False,
         owner_id: str | None = None,
+        job_claim: dict[str, Any] | None = None,
     ) -> str:
-        """Analyzes dependencies and indexes chunks; if `files` and prior `file_hashes` exist, re-embeds only changed files."""
-        active_embedder = embedder or NvidiaEmbedder()
-        repo_id = self.get_or_create_repository(repo_url=repo_url, branch=branch, owner_id=owner_id)
-        new_hashes = build_file_manifest(files) if files else None
-        pipeline_version = self.pipeline_version(active_embedder.model, active_embedder.dimensions)
+        """Builds an isolated run in bounded batches, then atomically publishes it."""
+        embedder = embedder or NvidiaEmbedder()
+        repo_id = self.get_or_create_repository(repo_url, branch, owner_id)
+        existing = self.get_repository(repo_id) or {}
+        old_run = existing.get("active_run_id") or None
+        hashes = build_file_manifest(files) if files is not None else None
+        old_hashes = existing.get("file_hashes") or {}
+        version = self.pipeline_version(embedder.model, embedder.dimensions)
+        incremental = bool(hashes and old_run and old_hashes
+                           and existing.get("embed_model") == embedder.model
+                           and existing.get("embedding_dim") == embedder.dimensions
+                           and existing.get("pipeline_version") == version)
+        changed = {p for p, h in (hashes or {}).items() if old_hashes.get(p) != h}
+        deleted = set(old_hashes) - set(hashes or {}) if hashes is not None else set()
+        if incremental and not changed and not deleted:
+            self.last_sync_stats = {"mode": "noop", "changed_files": 0, "deleted_files": 0,
+                                    "unchanged_files": len(hashes), "embedded_chunks": 0}
+            return repo_id
 
-        existing_repo = self.get_repository(repo_id) if new_hashes else None
-        active_run_id = str((existing_repo or {}).get("active_run_id") or "")
-        old_hashes = (existing_repo or {}).get("file_hashes")
-
-        # Incremental reuse is only valid if the existing rows were produced by the same chunker,
-        # header format, dependency extractor, and embedding model. Without this check, editing
-        # any of those left every file hash unchanged and the index silently stale.
-        can_incremental = (
-            bool(new_hashes)
-            and bool(active_run_id)
-            and isinstance(old_hashes, dict)
-            and len(old_hashes) > 0
-            and (existing_repo or {}).get("embed_model") in {None, active_embedder.model}
-            and (existing_repo or {}).get("embedding_dim") in {None, active_embedder.dimensions}
-            and (existing_repo or {}).get("pipeline_version") in {None, pipeline_version}
-        )
-
-        if can_incremental and new_hashes is not None and isinstance(old_hashes, dict):
-            deleted_files = [fp for fp in old_hashes if fp not in new_hashes]
-            changed_files = [fp for fp, h in new_hashes.items() if old_hashes.get(fp) != h]
-            unchanged_files = [fp for fp, h in new_hashes.items() if old_hashes.get(fp) == h]
-
-            # Fast path: zero files added, modified, or deleted -> zero embedding calls
-            if not changed_files and not deleted_files:
-                self.last_sync_stats = {
-                    "mode": "noop",
-                    "changed_files": 0,
-                    "unchanged_files": len(unchanged_files),
-                    "deleted_files": 0,
-                    "embedded_chunks": 0,
-                }
-                return repo_id
-
-            # Partial update path: at least one file is unchanged, so only re-embed changed files
-            if unchanged_files:
-                all_chunks = list(chunks)
-                analyzer = dependency_analyzer or DependencyAnalyzer()
-                if all_chunks:
-                    analyzer.analyze(all_chunks, files=files)
-                for f in files or []:
-                    f.content = ""
-
-                # Imports and callers are derived by parsing every file, so a rename in one file
-                # invalidates metadata of files whose own bytes did not change. Signature
-                # comparison turns that silently-stale case into a re-chunk of the affected files.
-                edge_signatures = self._file_edge_signatures(all_chunks)
-                stored_edges = (existing_repo or {}).get("file_edges")
-                stored_edges = stored_edges if isinstance(stored_edges, dict) else {}
-                edge_changed = [
-                    fp
-                    for fp in unchanged_files
-                    if stored_edges.get(fp) and stored_edges.get(fp) != edge_signatures.get(fp)
-                ]
-
-                changed_set = set(changed_files) | set(edge_changed)
-                paths_to_replace = sorted(changed_set | set(deleted_files))
-
-                repo_summary = ""
-                if include_summaries and all_chunks:
-                    active_summarizer = summarizer or RepoSummarizer()
-                    file_summaries = active_summarizer.build_file_summary_chunks(all_chunks, use_llm=llm_summaries)
-                    all_chunks.extend(file_summaries)
-                    repo_summary = active_summarizer.build_repo_summary(
-                        repo_url=repo_url,
-                        file_summary_chunks=file_summaries,
-                        use_llm=llm_summaries,
-                    )
-
-                chunks_by_file: dict[str, list[CodeChunk]] = defaultdict(list)
-                unchanged_chunk_count = 0
-                for chunk in all_chunks:
-                    if chunk.file_path in changed_set:
-                        chunks_by_file[chunk.file_path].append(chunk)
-                    else:
-                        unchanged_chunk_count += 1
-
-                # Unchanged files' rows are never touched. Changed and deleted files are swapped
-                # in bounded, individually atomic groups inside the existing active run.
-                embedded_count = self._replace_changed_files(
-                    repo_id, active_run_id, active_embedder, paths_to_replace, chunks_by_file
-                )
-
-                activated = self._activate_run(
-                    repo_id=repo_id,
-                    run_id=active_run_id,
-                    chunk_count=unchanged_chunk_count + embedded_count,
-                    embed_model=active_embedder.model,
-                    embedding_dim=active_embedder.dimensions,
-                    repo_summary=repo_summary,
-                    file_hashes=new_hashes,
-                    pipeline_version=pipeline_version,
-                    file_edges=edge_signatures,
-                    expected_run_id=active_run_id,
-                )
-                if not activated:
-                    raise RuntimeError("The active index changed while this sync was running.")
-
-                self.last_sync_stats = {
-                    "mode": "incremental",
-                    "changed_files": len(changed_files),
-                    "edge_invalidated_files": len(edge_changed),
-                    "unchanged_files": len(unchanged_files),
-                    "deleted_files": len(deleted_files),
-                    "reused_chunks": unchanged_chunk_count,
-                    "embedded_chunks": embedded_count,
-                }
-                return repo_id
-
-        # Full indexing run (first-time index or full rebuild)
-        run_id = str(uuid.uuid4())
         all_chunks = list(chunks)
-        file_edges: dict[str, str] = {}
-        if all_chunks:
-            analyzer = dependency_analyzer or DependencyAnalyzer()
-            analyzer.analyze(all_chunks, files=files)
-            file_edges = self._file_edge_signatures(all_chunks)
-        for f in files or []:
-            f.content = ""
-
+        (dependency_analyzer or DependencyAnalyzer()).analyze(all_chunks, files=files)
+        edges = self._file_edge_signatures(all_chunks)
+        old_edges = existing.get("file_edges") or {}
+        edge_changed = {p for p in (hashes or {}) if old_edges.get(p) != edges.get(p)} - changed
+        replace = changed | edge_changed
+        for file in files or []:
+            file.content = ""
         repo_summary = ""
         if include_summaries and all_chunks:
-            active_summarizer = summarizer or RepoSummarizer()
-            file_summaries = active_summarizer.build_file_summary_chunks(all_chunks, use_llm=llm_summaries)
-            all_chunks.extend(file_summaries)
-            repo_summary = active_summarizer.build_repo_summary(
-                repo_url=repo_url,
-                file_summary_chunks=file_summaries,
-                use_llm=llm_summaries,
-            )
+            summarizer = summarizer or RepoSummarizer()
+            summaries = summarizer.build_file_summary_chunks(all_chunks, use_llm=llm_summaries)
+            all_chunks.extend(summaries)
+            repo_summary = summarizer.build_repo_summary(repo_url, summaries, use_llm=llm_summaries)
 
-        total = 0
+        run_id = str(uuid.uuid4())
+        reused = embedded = 0
         try:
-            for embedded_batch in active_embedder.iter_embedded_chunks(all_chunks):
-                self._check_dimensions(embedded_batch, active_embedder.dimensions)
-                total += self.insert_chunks(repo_id=repo_id, run_id=run_id, embedded_chunks=embedded_batch)
-
-            self._activate_run(
-                repo_id=repo_id,
-                run_id=run_id,
-                chunk_count=total,
-                embed_model=active_embedder.model,
-                embedding_dim=active_embedder.dimensions,
-                repo_summary=repo_summary,
-                file_hashes=new_hashes,
-                pipeline_version=pipeline_version,
-                file_edges=file_edges,
-            )
-            self.last_sync_stats = {
-                "mode": "full",
-                "changed_files": len(new_hashes) if new_hashes else 0,
-                "unchanged_files": 0,
-                "deleted_files": 0,
-                "embedded_chunks": total,
-            }
+            unchanged = sorted(set(hashes or {}) - replace) if incremental else []
+            if unchanged:
+                reused = int(self.client.rpc("copy_chunks_to_run", {
+                    "p_repo_id": repo_id, "p_source_run": old_run,
+                    "p_target_run": run_id, "p_file_paths": unchanged,
+                }).execute().data or 0)
+            pending = []
+            to_embed = [c for c in all_chunks if not incremental or c.file_path in replace]
+            for batch in embedder.iter_embedded_chunks(to_embed):
+                self._check_dimensions(batch, embedder.dimensions)
+                pending.extend(batch)
+                while len(pending) >= self.batch_size:
+                    embedded += self.insert_chunks(repo_id, run_id, pending[:self.batch_size])
+                    del pending[:self.batch_size]
+            embedded += self.insert_chunks(repo_id, run_id, pending)
+            if not self._activate_run(
+                repo_id, run_id, reused + embedded, embedder.model, embedder.dimensions,
+                repo_summary, hashes, version, edges, expected_run_id=old_run, job_claim=job_claim,
+            ):
+                raise RuntimeError("Index or worker claim changed while this job was running.")
         except BaseException:
             try:
                 self._delete_run(repo_id, run_id)
             except Exception:
-                pass
+                pass  # An orphan staging run is safe; never delete an active run.
             raise
 
-        try:
-            self._delete_stale_runs(repo_id, keep_run_id=run_id)
-        except Exception:
-            pass
-
+        if old_run:
+            try:
+                self._delete_run(repo_id, old_run)
+            except Exception:
+                pass
+        self.last_sync_stats = {
+            "mode": "incremental" if incremental else "full", "changed_files": len(changed),
+            "edge_invalidated_files": len(edge_changed) if incremental else 0,
+            "unchanged_files": len(unchanged), "deleted_files": len(deleted),
+            "reused_chunks": reused, "embedded_chunks": embedded,
+        }
         return repo_id
 
     # ---------- unified hybrid search ----------
