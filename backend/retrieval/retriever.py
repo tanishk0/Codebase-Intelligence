@@ -76,7 +76,7 @@ class CodebaseRetriever:
 
     @staticmethod
     def _extract_dependency_symbols(chunks: list[dict[str, Any]], max_primary: int = 3) -> list[str]:
-        """Collects 1-hop qualified callers from the top primary chunks."""
+        """Collects 1-hop callers from the top primary chunks."""
         primary_symbols = {
             str(c.get("symbol_name") or "")
             for c in chunks
@@ -87,7 +87,7 @@ class CodebaseRetriever:
 
         for c in chunks[:max_primary]:
             called_by_list = [str(x) for x in (c.get("called_by") or []) if x]
-            for sym in (edge for edge in called_by_list if "." in edge):
+            for sym in called_by_list:
                 bare = sym.rsplit(".", 1)[-1]
                 if not bare or bare in primary_symbols or sym in seen:
                     continue
