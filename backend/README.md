@@ -23,14 +23,15 @@ The backend listens on `127.0.0.1:8000`. Vite development runs separately on por
 - `ingestion/dependency.py`: import, inheritance, and call relationships, including aliases and barrel resolution.
 - `ingestion/summarizer.py`: file/repository outlines and optional LLM-enriched summaries.
 - `ingestion/embedder.py`: batched NVIDIA embeddings with query/passage encoding, request limits, and retries.
-- `ingestion/vector_store.py`: Supabase storage, owner-specific repository identity, full-run activation, incremental file replacements, BM25/semantic search fusion, and conversation persistence.
-- `ingestion/jobs.py`: durable indexing jobs with atomic claims, leases, heartbeats, and expired-job recovery.
+- `ingestion/vector_store.py`: Supabase storage, owner-specific repository identity, full-run activation, staged incremental builds, BM25/semantic search fusion, and conversation persistence.
+- `ingestion/jobs.py`: durable indexing jobs with atomic claims, fenced updates, transient-error retries, and expired-job recovery.
 - `retrieval/query_router.py`: follow-up rewriting, file/symbol hints, and retrieval skipping for greetings/meta questions. Code questions share one hybrid retrieval path.
 - `retrieval/reranker.py`: NVIDIA cross-encoder ranking and context merging/budgeting.
 - `retrieval/retriever.py`: hybrid search, prior-chunk carry-over, reranking, and context expansion with headers and up to four one-hop callers.
 - `retrieval/chat_engine.py`: grounded cited answers, streaming, recent-turn memory, rolling summaries, and persistence.
 - `supabase_schema.sql`: complete idempotent schema for fresh installs.
-- `migrations/001_workspace_ownership.sql`: ownership and backend-only database access for existing installs. Apply before using the updated API.
+- `migrations/001_workspace_ownership.sql`: ownership and backend-only database access for existing installs.
+- `migrations/002_index_reliability.sql`: atomic staged publication, active-run-safe cleanup, and a shared NVIDIA request budget. Apply after migration 001 before starting this backend; the complete schema includes both.
 
 ## Models and limits
 
@@ -38,7 +39,9 @@ Defaults in `config.py` use `nvidia/llama-nemotron-embed-vl-1b-v2` with 1024-dim
 
 Retrieval defaults to 40 candidates, eight final chunks, and a 6,000-token code-context budget. Loading is capped at 2,000 files, 500 KB per file, and 50 MB total source. The `local` input indexes this backend directory, with change detection every 15 seconds while running.
 
-Full builds preserve the live run until activation. Incremental sync replaces bounded file groups atomically within the current run; a failure after an earlier group commits can leave a partially updated repository until retry.
+Both full and incremental builds preserve the live run until a fenced, atomic publication. Unchanged rows are copied into the staging run, and embedding batches are buffered into `SUPABASE_BATCH_SIZE` database writes. A failed or superseded build cannot publish or delete the active run. Background job retries rebuild staging from scratch; they do not resume partial embedding progress. Applying the graph fixes changes the pipeline fingerprint, so existing indexes rebuild on their next sync.
+
+The shared NVIDIA limiter uses the database clock and a hash of the API key, never the key itself. Background requests obey both the total request interval and a separate background interval. Worker-loop and heartbeat failures are logged.
 
 ## Tests
 
