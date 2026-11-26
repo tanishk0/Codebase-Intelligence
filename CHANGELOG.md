@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Hide pending/empty repositories and remove failed first-time indexes while retaining private job errors; apply `backend/migrations/003_failed_ingestion_cleanup.sql`. Existing working indexes survive reindex failures.
+
 - Replace fixed retrieval quotas with a configurable relevance cutoff; score supporting context against the query, permit empty results, and expose relevance scores and retrieval-stage counts.
 
 - Fence worker heartbeats, results, expiry recovery, and index publication by claim.
