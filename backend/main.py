@@ -415,7 +415,8 @@ def health_check() -> dict[str, Any]:
 def list_repos(_auth: AuthContext = Depends(require_auth)) -> dict[str, Any]:
     try:
         store = SupabaseVectorStore()
-        return {"repos": store.list_repositories(owner_id=_auth.user_id)}
+        return {"repos": [repo for repo in store.list_repositories(owner_id=_auth.user_id)
+                          if repo.get("active_run_id") and int(repo.get("chunk_count") or 0) > 0]}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -581,7 +582,10 @@ def get_index_job(job_id: str, _auth: AuthContext = Depends(require_auth)) -> di
         row = job_store.get(job_id)
         if not row:
             raise HTTPException(status_code=404, detail="Job not found.")
-        require_repository(SupabaseVectorStore(), str(row["repo_id"]), _auth)
+        if row.get("owner_id") != _auth.user_id:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        if row.get("repo_id"):
+            require_repository(SupabaseVectorStore(), str(row["repo_id"]), _auth)
         return {"job": public_job(row)}
     except HTTPException:
         raise
