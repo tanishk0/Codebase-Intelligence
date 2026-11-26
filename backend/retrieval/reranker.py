@@ -143,8 +143,9 @@ class NvidiaCrossEncoderReranker:
 class ContextAssembler:
     """Expands top chunks with class headers/preambles, merges overlapping spans, and enforces a token budget."""
 
-    def __init__(self, token_budget: int | None = None) -> None:
-        self.token_budget = token_budget or settings.RETRIEVAL_CONTEXT_TOKEN_BUDGET
+    def __init__(self, token_budget: int | None = None, max_chunks: int | None = None) -> None:
+        self.token_budget = settings.RETRIEVAL_CONTEXT_TOKEN_BUDGET if token_budget is None else token_budget
+        self.max_chunks = settings.RETRIEVAL_MAX_CONTEXT_CHUNKS if max_chunks is None else max_chunks
 
     @staticmethod
     def merge_adjacent_chunks(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -204,52 +205,70 @@ class ContextAssembler:
         all_items.sort(key=lambda x: float(x.get("rerank_score") or 0.0), reverse=True)
         return all_items
 
+    @staticmethod
+    def _cost(chunk: dict[str, Any]) -> int:
+        # Include the citation/fence wrapper in the approximate character budget.
+        return len(str(chunk.get("content") or "")) + len(str(chunk.get("file_path") or "")) + 64
+
+    def _select(self, chunks: list[dict[str, Any]], limit: int,
+                initial: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+        selected = list(initial or [])
+        used = sum(self._cost(c) for c in selected)
+        per_file: dict[str, int] = defaultdict(int)
+        for chunk in selected:
+            per_file[str(chunk.get("file_path") or "")] += 1
+        for chunk in chunks:
+            if len(selected) >= limit:
+                break
+            path = str(chunk.get("file_path") or "")
+            if per_file[path] >= settings.RETRIEVAL_MAX_CHUNKS_PER_FILE:
+                continue
+            if not str(chunk.get("content") or "").strip():
+                continue
+            # Headers already contained in a retained code span add no new code.
+            if any(path == c.get("file_path") and c.get("node_type") != "file_summary"
+                   and c.get("start_line") is not None and chunk.get("start_line") is not None
+                   and int(c["start_line"]) <= int(chunk["start_line"])
+                   and int(c.get("end_line") or c["start_line"]) >= int(chunk.get("end_line") or chunk["start_line"])
+                   for c in selected):
+                continue
+            cost = self._cost(chunk)
+            if used + cost > self.token_budget * 4:
+                continue
+            selected.append(chunk)
+            per_file[path] += 1
+            used += cost
+        return selected
+
+    def select_primary(self, ranked: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]]:
+        merged = self.merge_adjacent_chunks(NvidiaCrossEncoderReranker.deduplicate(ranked))
+        return self._select(merged, min(top_k, self.max_chunks))
+
     def assemble(
         self,
         primary_chunks: list[dict[str, Any]],
         neighbor_chunks: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        """Attaches missing class headers and file preambles, merges overlaps, and trims to token budget."""
-        if not primary_chunks:
+        """Caps the complete context, attaching support only to retained primary hits."""
+        primary = self.select_primary(primary_chunks, settings.RETRIEVAL_TOP_K)
+        if not primary:
             return []
-
-        merged_primary = self.merge_adjacent_chunks(primary_chunks)
-        seen_keys = {
-            (str(c.get("file_path")), int(c.get("start_line") or 0), int(c.get("end_line") or 0))
-            for c in merged_primary
-        }
-
-        supporting: list[dict[str, Any]] = []
-        for nb in neighbor_chunks or []:
-            key = (str(nb.get("file_path")), int(nb.get("start_line") or 0), int(nb.get("end_line") or 0))
-            if key in seen_keys:
+        files = {c.get("file_path") for c in primary}
+        classes = {(c.get("file_path"), c.get("parent_class")) for c in primary
+                   if c.get("node_type") == "method" and c.get("parent_class")}
+        supporting = []
+        for neighbor in NvidiaCrossEncoderReranker.deduplicate(neighbor_chunks or []):
+            kind = neighbor.get("node_type")
+            if neighbor.get("is_dependency_neighbor"):
+                pass
+            elif kind == "class_header" and (neighbor.get("file_path"), neighbor.get("parent_class")) in classes:
+                pass
+            elif kind == "module_preamble" and neighbor.get("file_path") in files:
+                pass
+            else:
                 continue
-            seen_keys.add(key)
-            nb_copy = dict(nb)
-            nb_copy.setdefault("rerank_score", 0.05)
-            nb_copy["is_context_expansion"] = True
-            supporting.append(nb_copy)
-
-        def _support_priority(item: dict[str, Any]) -> int:
-            if item.get("node_type") == "class_header":
-                return 0
-            if item.get("is_dependency_neighbor") or item.get("node_type") in {"function", "method", "class"}:
-                return 1
-            return 2
-
-        supporting.sort(key=_support_priority)
-
-        char_budget = self.token_budget * 4
-        used_chars = 0
-        final_chunks: list[dict[str, Any]] = []
-
-        for chunk in merged_primary + supporting:
-            content = str(chunk.get("content") or "")
-            # Keep the budget strict. Sending partial code without an explicit user
-            # request is more misleading than omitting a chunk that does not fit.
-            if used_chars + len(content) > char_budget:
-                continue
-            final_chunks.append(chunk)
-            used_chars += len(content)
-
-        return final_chunks
+            supporting.append({**neighbor, "is_context_expansion": True})
+        supporting.sort(key=lambda c: 0 if c.get("node_type") == "class_header" else
+                        1 if c.get("is_dependency_neighbor") else 2)
+        limit = min(self.max_chunks, len(primary) + settings.RETRIEVAL_MAX_SUPPORTING_CHUNKS)
+        return self._select(supporting, limit, initial=primary)
