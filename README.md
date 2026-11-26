@@ -7,7 +7,7 @@ Arcline indexes a GitHub repository and answers questions about its code with fi
 Requirements: Python 3.11+, uv, Node.js/npm, Git, a Supabase project running Postgres 15+, and NVIDIA API access to the configured embedding, reranking, and chat models.
 
 1. Copy `.env.example` to `.env` at the repository root and fill in the credentials. `SUPABASE_KEY` must be a backend secret/service-role key. `SUPABASE_ANON_KEY` is a separate public publishable/anon key used for sign-in.
-2. For a new database, run `backend/supabase_schema.sql` in Supabase's SQL Editor. For an existing database, run `backend/migrations/001_workspace_ownership.sql` before starting this version.
+2. For a new database, run `backend/supabase_schema.sql` in Supabase's SQL Editor. For an existing database, run `backend/migrations/001_workspace_ownership.sql` followed by `backend/migrations/002_index_reliability.sql` before starting this version.
 3. Enable Google in Supabase Authentication providers, configure its Google OAuth credentials, and allow `http://localhost:5173/workspace` as a redirect URL. Add your production `/workspace` URL when deploying.
 4. Install and start the backend:
 
@@ -35,7 +35,7 @@ Git clone → safe text-file loading → Tree-sitter chunks and dependency analy
 
 Questions → optional follow-up rewriting → semantic and BM25 search → reciprocal rank fusion → model reranking → headers and one-hop caller context → cited, streamed answer.
 
-Python, JavaScript, TypeScript, JSX, and TSX receive AST-aware parsing; other text files use line-based chunks. Full index builds activate a new run after embedding succeeds. Incremental updates reuse unchanged files and atomically replace changed files in bounded groups; the entire incremental repository update is not one transaction. Reindex jobs persist in Supabase with worker leases and heartbeats.
+Python, JavaScript, TypeScript, JSX, and TSX receive AST-aware parsing; other text files use line-based chunks. Full and incremental builds write isolated staging runs in bounded database batches, copying unchanged embeddings when possible. Publication atomically checks the previous index and worker claim before activating the new run. Initial ingestion and reindex jobs persist in Supabase with fenced leases, heartbeats, and bounded retries for transient database errors. NVIDIA request slots are coordinated through Supabase across processes and hosts; waiting background work does not reserve future interactive slots.
 
 The special `local` repository indexes only this checkout's `backend/` directory. While the backend runs, it checks registered local indexes every 15 seconds. Environment files and `.pem`/`.key` files are excluded from ingestion.
 
