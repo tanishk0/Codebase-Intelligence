@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Fence worker heartbeats, results, expiry recovery, and index publication by claim.
+- Publish full and incremental staging runs atomically, preserve active indexes during cleanup, and bound database batches independently of file size.
+- Queue initial ingestion, retry transient database failures, and coordinate NVIDIA request limits across workers.
+- Preserve symbol-level dependency fingerprints, resolve TypeScript named aliases, avoid unimported call guesses, and expand top-level callers.
+- Existing installations must apply `backend/migrations/002_index_reliability.sql` before starting the updated backend.
+
 ## v1.0.0 — 2026-11-26
 
 The first versioned release of Arcline, a repository assistant for understanding code through cited, conversational answers.
