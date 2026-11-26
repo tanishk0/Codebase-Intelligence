@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from typing import Any
+import httpx
 from supabase import Client
 from config import settings
 from ingestion.vector_store import shared_supabase_client
@@ -8,6 +9,14 @@ ACTIVE_STATUSES = ("queued", "running")
 TERMINAL_STATUSES = ("succeeded", "failed")
 DEFAULT_LEASE_SECONDS = settings.INDEX_JOB_LEASE_SECONDS
 MAX_ATTEMPTS = 2
+
+
+def retryable_error(error: Exception) -> bool:
+    code = str(getattr(error, "code", ""))
+    return isinstance(error, (httpx.TransportError, TimeoutError, ConnectionError)) or code in {
+        "429", "500", "502", "503", "504", "40001", "40P01", "57014",
+        "PGRST000", "PGRST001", "PGRST002", "PGRST003",
+    } or code.startswith("08")
 
 _JOB_COLUMNS = (
     "id,repo_id,kind,status,repo_url,branch,llm_summaries,base_run_id,target_run_id,"
@@ -128,77 +137,45 @@ class IndexJobStore:
             rows = [rows]
         return dict(rows[0]) if rows else None
 
-    def heartbeat(self, job_id: str, lease_seconds: int = DEFAULT_LEASE_SECONDS) -> None:
-        """Extends the lease so a long embedding run is not mistaken for a crashed worker."""
+    def _claim_update(self, job_id: str, worker_id: str, attempt: int, payload: dict[str, Any]) -> bool:
+        return bool(self.client.table("index_jobs").update(payload).eq("id", job_id)
+                    .eq("status", "running").eq("worker_id", worker_id).eq("attempt", attempt)
+                    .gt("lease_expires_at", _iso(_utc_now())).execute().data)
+
+    def heartbeat(self, job_id: str, lease_seconds: int = DEFAULT_LEASE_SECONDS,
+                  *, worker_id: str, attempt: int) -> bool:
         now = _utc_now()
-        self.client.table("index_jobs").update(
-            {
-                "heartbeat_at": _iso(now),
-                "lease_expires_at": _iso(now + timedelta(seconds=lease_seconds)),
-            }
-        ).eq("id", job_id).eq("status", "running").execute()
+        return self._claim_update(job_id, worker_id, attempt, {
+            "heartbeat_at": _iso(now), "lease_expires_at": _iso(now + timedelta(seconds=lease_seconds)),
+        })
 
-    def succeed(
-        self,
-        job_id: str,
-        stats: dict[str, Any] | None = None,
-        target_run_id: str | None = None,
-    ) -> None:
-        payload: dict[str, Any] = {
-            "status": "succeeded",
-            "finished_at": _iso(_utc_now()),
-            "stats": stats or {},
-            "error": "",
-            "lease_expires_at": None,
-        }
-        if target_run_id:
-            payload["target_run_id"] = target_run_id
-        self.client.table("index_jobs").update(payload).eq("id", job_id).execute()
+    def succeed(self, job_id: str, stats: dict[str, Any] | None = None,
+                *, worker_id: str, attempt: int) -> bool:
+        return self._claim_update(job_id, worker_id, attempt, {
+            "status": "succeeded", "finished_at": _iso(_utc_now()), "stats": stats or {},
+            "error": "", "lease_expires_at": None,
+        })
 
-    def fail(self, job_id: str, error: str) -> None:
-        self.client.table("index_jobs").update(
-            {
-                "status": "failed",
-                "finished_at": _iso(_utc_now()),
-                "error": (error or "")[:2000],
-                "lease_expires_at": None,
-            }
-        ).eq("id", job_id).execute()
+    def fail(self, job_id: str, error: str, *, worker_id: str, attempt: int,
+             retry: bool = False) -> bool:
+        requeue = retry and attempt < MAX_ATTEMPTS
+        return self._claim_update(job_id, worker_id, attempt, {
+            "status": "queued" if requeue else "failed", "error": (error or "")[:2000],
+            "finished_at": None if requeue else _iso(_utc_now()), "lease_expires_at": None,
+        })
 
     def sweep_expired(self) -> dict[str, int]:
-        """Recovers jobs whose worker died: requeue once, then mark failed.
-
-        Without this, a crash mid-index leaves a repo permanently "running" and the partial
-        unique index blocks every future sync for that repository.
-        """
-        res = (
-            self.client.table("index_jobs")
-            .select("id,attempt")
-            .eq("status", "running")
-            .lt("lease_expires_at", _iso(_utc_now()))
-            .execute()
-        )
-
-        requeued = 0
-        failed = 0
-        for row in res.data or []:
-            job_id = str(row["id"])
-            if int(row.get("attempt") or 0) < MAX_ATTEMPTS:
-                self.client.table("index_jobs").update(
-                    {
-                        "status": "queued",
-                        "worker_id": "",
-                        "lease_expires_at": None,
-                        "started_at": None,
-                        "error": "requeued after lease expiry",
-                    }
-                ).eq("id", job_id).execute()
-                requeued += 1
-            else:
-                self.fail(job_id, "Job lease expired and retry limit was reached.")
-                failed += 1
-
-        return {"requeued": requeued, "failed": failed}
+        """Recheck status, expiry, and attempt inside each atomic UPDATE."""
+        cutoff = _iso(_utc_now())
+        table = self.client.table("index_jobs")
+        requeued = table.update({"status": "queued", "worker_id": "", "lease_expires_at": None,
+                                 "started_at": None, "error": "requeued after lease expiry"}) \
+            .eq("status", "running").lt("lease_expires_at", cutoff).lt("attempt", MAX_ATTEMPTS).execute()
+        failed = self.client.table("index_jobs").update({
+            "status": "failed", "finished_at": cutoff, "lease_expires_at": None,
+            "error": "Job lease expired and retry limit was reached.",
+        }).eq("status", "running").lt("lease_expires_at", cutoff).gte("attempt", MAX_ATTEMPTS).execute()
+        return {"requeued": len(requeued.data or []), "failed": len(failed.data or [])}
 
 
 def public_job(row: dict[str, Any]) -> dict[str, Any]:
