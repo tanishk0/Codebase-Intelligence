@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Cap complete retrieval context, enforce per-file limits, expand only retained hits, and expose retrieval-stage counts.
+- Replace fixed retrieval quotas with a configurable relevance cutoff; score supporting context against the query, permit empty results, and expose relevance scores and retrieval-stage counts.
 
 - Fence worker heartbeats, results, expiry recovery, and index publication by claim.
 - Publish full and incremental staging runs atomically, preserve active indexes during cleanup, and bound database batches independently of file size.
