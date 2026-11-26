@@ -617,6 +617,8 @@ def _format_retrieved_chunks(chunks: list[dict[str, Any]]) -> list[dict[str, Any
             "rrf_score": round(float(c.get("rrf_score") or 0.0), 4),
             "fts_rank": round(float(c.get("fts_rank") or 0.0), 4),
             "rerank_score": round(float(c.get("rerank_score") or 0.0), 4),
+            "rerank_relevance": round(float(c["rerank_relevance"]), 4)
+            if c.get("rerank_relevance") is not None else None,
             "is_context_expansion": bool(c.get("is_context_expansion", False)),
             "is_dependency_neighbor": bool(c.get("is_dependency_neighbor", False)),
             "content": c.get("content", ""),
