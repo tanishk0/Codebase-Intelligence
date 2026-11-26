@@ -2,6 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import json
+import logging
 from pathlib import Path
 import time
 from typing import Any, Iterator
@@ -17,8 +18,8 @@ import uvicorn
 from config import BACKEND_DIR, ROOT_DIR, settings
 from ingestion.chunker import TreeSitterChunker
 from ingestion.embedder import NvidiaEmbedder
-from ingestion.git_clone import RepoCloner
-from ingestion.jobs import IndexJobStore, public_job
+from ingestion.git_clone import RepoCloner, validate_github_url
+from ingestion.jobs import IndexJobStore, public_job, retryable_error
 from ingestion.loader import build_file_manifest, load_repository_files
 from ingestion.summarizer import RepoSummarizer
 from ingestion.vector_store import SupabaseVectorStore
@@ -31,10 +32,12 @@ from retrieval.retriever import CodebaseRetriever
 FRONTEND_DIR = ROOT_DIR / "frontend"
 LOCAL_REPO_URL = "https://github.com/local/codebase-copilot"
 _SYNC_LOCKS: dict[str, asyncio.Lock] = {}
+_WORKER_GATE = asyncio.Semaphore(1)
+_LOG = logging.getLogger(__name__)
 _WORKER_ID = f"worker-{uuid.uuid4().hex[:8]}"
 
 
-def _execute_ingest(raw_url: str, branch: str | None = None, llm_summaries: bool = False, owner_id: str | None = None) -> dict[str, Any]:
+def _execute_ingest(raw_url: str, branch: str | None = None, llm_summaries: bool = False, owner_id: str | None = None, *, job: dict[str, Any] | None = None) -> dict[str, Any]:
     """Loads files with SHA-256 hashes, chunks ASTs, and runs full or incremental indexing."""
     store = SupabaseVectorStore()
     embedder = NvidiaEmbedder()
@@ -71,6 +74,7 @@ def _execute_ingest(raw_url: str, branch: str | None = None, llm_summaries: bool
         summarizer=summarizer,
         llm_summaries=llm_summaries,
         owner_id=owner_id,
+        job_claim=job,
     )
     repo_meta = store.get_repository(repo_id) or {}
     return {
@@ -83,14 +87,20 @@ def _execute_ingest(raw_url: str, branch: str | None = None, llm_summaries: bool
     }
 
 
-async def _heartbeat_loop(job_store: IndexJobStore, job_id: str) -> None:
+async def _heartbeat_loop(job_store: IndexJobStore, job: dict[str, Any]) -> None:
     """Periodically extends the job lease while an indexing job is actively running."""
     while True:
         await asyncio.sleep(settings.INDEX_JOB_HEARTBEAT_SECONDS)
         try:
-            await asyncio.to_thread(job_store.heartbeat, job_id, settings.INDEX_JOB_LEASE_SECONDS)
+            renewed = await asyncio.to_thread(
+                job_store.heartbeat, job["id"], settings.INDEX_JOB_LEASE_SECONDS,
+                worker_id=job["worker_id"], attempt=job["attempt"],
+            )
+            if not renewed:
+                _LOG.warning("Index job %s lost its lease", job["id"])
+                return
         except Exception:
-            pass
+            _LOG.exception("Index heartbeat failed for %s", job["id"])
 
 
 async def _run_job_record(job: dict[str, Any], job_store: IndexJobStore) -> None:
@@ -102,42 +112,29 @@ async def _run_job_record(job: dict[str, Any], job_store: IndexJobStore) -> None
     lock_key = LOCAL_REPO_URL if repo_url.lower() == "local" else repo_url.rstrip("/")
     lock = _SYNC_LOCKS.setdefault(lock_key, asyncio.Lock())
 
-    heartbeat_task = asyncio.create_task(_heartbeat_loop(job_store, job_id))
+    heartbeat_task = asyncio.create_task(_heartbeat_loop(job_store, job))
     try:
         async with lock:
             repo = await asyncio.to_thread(SupabaseVectorStore().get_repository, str(job.get("repo_id") or ""))
             if not repo:
                 raise ValueError("Repository no longer exists.")
-            stats = await asyncio.to_thread(_execute_ingest, repo_url, branch, llm_summaries, repo.get("owner_id"))
-        await asyncio.to_thread(job_store.succeed, job_id, stats=stats)
+            stats = await asyncio.to_thread(_execute_ingest, repo_url, branch, llm_summaries, repo.get("owner_id"), job=job)
+        await asyncio.to_thread(job_store.succeed, job_id, stats=stats, worker_id=job["worker_id"], attempt=job["attempt"])
     except Exception as exc:
         try:
-            await asyncio.to_thread(job_store.fail, job_id, str(exc))
+            await asyncio.to_thread(job_store.fail, job_id, str(exc), worker_id=job["worker_id"],
+                                    attempt=job["attempt"], retry=retryable_error(exc))
         except Exception:
-            pass
+            _LOG.exception("Could not record failure for index job %s", job_id)
+        _LOG.exception("Index job %s failed", job_id)
     finally:
         heartbeat_task.cancel()
+        await asyncio.gather(heartbeat_task, return_exceptions=True)
 
 
 async def _claim_and_run_once() -> None:
     """Claims and executes one queued job from `index_jobs` if available."""
-    try:
-        job_store = IndexJobStore()
-        claimed = await asyncio.to_thread(
-            job_store.claim_next, _WORKER_ID, settings.INDEX_JOB_LEASE_SECONDS
-        )
-        if claimed:
-            await _run_job_record(claimed, job_store=job_store)
-    except Exception:
-        pass
-
-
-async def _background_job_worker_loop() -> None:
-    """Claims queued jobs from `index_jobs` (and sweeps expired leases) in the background."""
-    while True:
-        await asyncio.sleep(settings.INDEX_JOB_POLL_SECONDS)
-        if not (settings.NVIDIA_API_KEY and settings.SUPABASE_URL and settings.SUPABASE_KEY):
-            continue
+    async with _WORKER_GATE:
         try:
             job_store = IndexJobStore()
             await asyncio.to_thread(job_store.sweep_expired)
@@ -147,7 +144,14 @@ async def _background_job_worker_loop() -> None:
             if claimed:
                 await _run_job_record(claimed, job_store=job_store)
         except Exception:
-            pass
+            _LOG.exception("Index worker failed")
+
+
+async def _background_job_worker_loop() -> None:
+    while True:
+        await asyncio.sleep(settings.INDEX_JOB_POLL_SECONDS)
+        if settings.NVIDIA_API_KEY and settings.SUPABASE_URL and settings.SUPABASE_KEY:
+            await _claim_and_run_once()
 
 
 async def _background_local_sync_loop() -> None:
@@ -172,7 +176,7 @@ async def _background_local_sync_loop() -> None:
                         str(local_repo.get("branch") or "main"), "incremental", False,
                     )
         except Exception:
-            pass
+            _LOG.exception("Local index watcher failed")
 
 
 @asynccontextmanager
@@ -184,6 +188,7 @@ async def lifespan(_app: FastAPI):
     finally:
         sync_task.cancel()
         worker_task.cancel()
+        await asyncio.gather(sync_task, worker_task, return_exceptions=True)
 
 
 app = FastAPI(title="Arcline API", version="1.0.0", lifespan=lifespan)
@@ -485,17 +490,23 @@ def get_conversation_messages(
 @app.post("/api/ingest")
 async def ingest_repository(
     req: IngestRequest,
+    background_tasks: BackgroundTasks,
     _auth: AuthContext = Depends(require_auth),
 ) -> dict[str, Any]:
     raw_url = req.repo_url.strip()
     if not raw_url:
         raise HTTPException(status_code=400, detail="Repository URL is required.")
 
-    lock_key = LOCAL_REPO_URL if raw_url.lower() == "local" else raw_url.rstrip("/")
-    lock = _SYNC_LOCKS.setdefault(lock_key, asyncio.Lock())
+    repo_url = LOCAL_REPO_URL if raw_url.lower() == "local" else raw_url.rstrip("/")
     try:
-        async with lock:
-            return await asyncio.to_thread(_execute_ingest, raw_url, req.branch, req.llm_summaries, _auth.user_id)
+        if repo_url != LOCAL_REPO_URL:
+            validate_github_url(repo_url)
+        branch = req.branch or ("main" if repo_url == LOCAL_REPO_URL else "default")
+        store = SupabaseVectorStore()
+        repo_id = await asyncio.to_thread(store.get_or_create_repository, repo_url, branch, _auth.user_id)
+        row = await asyncio.to_thread(IndexJobStore().enqueue, repo_id, repo_url, branch, "full", req.llm_summaries)
+        background_tasks.add_task(_claim_and_run_once)
+        return public_job(row)
     except HTTPException:
         raise
     except Exception as exc:
@@ -516,15 +527,19 @@ async def reindex_repository(
         repo_url = str(repo["repo_url"])
         branch = str(repo.get("branch") or "main")
 
-        if wait:
-            lock = _SYNC_LOCKS.setdefault(repo_url, asyncio.Lock())
-            async with lock:
-                return await asyncio.to_thread(_execute_ingest, repo_url, branch, False, _auth.user_id)
-
         job_store = IndexJobStore()
         row = await asyncio.to_thread(
             job_store.enqueue, repo_id, repo_url, branch, "incremental", False
         )
+        if wait:
+            while row["status"] in {"queued", "running"}:
+                await _claim_and_run_once()
+                row = await asyncio.to_thread(job_store.get, row["id"])
+                if row["status"] in {"queued", "running"}:
+                    await asyncio.sleep(1)
+            if row["status"] != "succeeded":
+                raise HTTPException(status_code=400, detail=row.get("error") or "Indexing failed.")
+            return row.get("stats") or {}
         background_tasks.add_task(_claim_and_run_once)
         return public_job(row)
     except HTTPException:
