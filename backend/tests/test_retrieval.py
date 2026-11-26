@@ -7,6 +7,7 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from config import settings
 from ingestion.chunker import CodeChunk, TreeSitterChunker, build_search_text, split_identifier_tokens
 from ingestion.dependency import DependencyAnalyzer
 from ingestion.loader import LoadedFile
@@ -245,6 +246,63 @@ class TestRerankerAndContextAssembler(unittest.TestCase):
         assembler = ContextAssembler(token_budget=2)
         chunks = [{"file_path": "src/large.py", "content": "x" * 20, "rerank_score": 1.0}]
         self.assertEqual(assembler.assemble(chunks), [])
+
+    @staticmethod
+    def hit(index, path=None, kind="method", start=10, end=12):
+        return {"id": index, "file_path": path or f"f{index}.py", "start_line": start,
+                "end_line": end, "node_type": kind, "parent_class": f"C{index}",
+                "symbol_name": f"run{index}", "content": "def run(self): pass", "rerank_score": 1 - index / 100}
+
+    def test_final_context_caps_primary_and_supporting_chunks(self):
+        primary = [self.hit(i) for i in range(8)]
+        headers = [{**self.hit(100 + i, f"f{i}.py", "class_header", 1, 3),
+                    "parent_class": f"C{i}"} for i in range(8)]
+        preambles = [self.hit(200 + i, f"f{i}.py", "module_preamble", 4, 5) for i in range(8)]
+        dependencies = [{**self.hit(300 + i, f"dep{i}.py", "function"),
+                         "is_dependency_neighbor": True} for i in range(4)]
+        with patch.object(settings, "RETRIEVAL_TOP_K", 4), \
+             patch.object(settings, "RETRIEVAL_MAX_CONTEXT_CHUNKS", 6), \
+             patch.object(settings, "RETRIEVAL_MAX_SUPPORTING_CHUNKS", 2):
+            result = ContextAssembler().assemble(primary, headers + preambles + dependencies)
+        self.assertEqual(len(result), 6)
+        self.assertEqual(sum(bool(c.get("is_context_expansion")) for c in result), 2)
+        self.assertFalse(any(c["file_path"] in {f"f{i}.py" for i in range(4, 8)} for c in result))
+
+    def test_primary_selection_enforces_per_file_limit_without_losing_other_files(self):
+        ranked = [self.hit(i, "shared.py", start=i * 10, end=i * 10 + 2) for i in range(5)]
+        ranked.append(self.hit(9, "other.py"))
+        with patch.object(settings, "RETRIEVAL_MAX_CHUNKS_PER_FILE", 3):
+            result = ContextAssembler().select_primary(ranked, top_k=4)
+        self.assertEqual([c["id"] for c in result], [0, 1, 2, 9])
+
+    def test_headers_for_discarded_primary_chunks_are_not_attached(self):
+        primary = [self.hit(1), {**self.hit(2), "content": "x" * 1000}]
+        neighbors = [{**self.hit(10, "f2.py", "class_header", 1, 3), "parent_class": "C2"}]
+        result = ContextAssembler(token_budget=100).assemble(primary, neighbors)
+        self.assertEqual([c["id"] for c in result], [1])
+
+    def test_supporting_context_respects_file_cap_and_existing_spans(self):
+        primary = [self.hit(i, "shared.py", start=i * 10 + 10, end=i * 10 + 12) for i in range(3)]
+        neighbors = [{**self.hit(99, "shared.py", "class_header", 1, 3), "parent_class": "C0"}]
+        self.assertEqual(len(ContextAssembler().assemble(primary, neighbors)), 3)
+        whole_class = self.hit(1, "shared.py", "class", 1, 50)
+        dependency = {**self.hit(2, "shared.py", "method", 10, 12), "is_dependency_neighbor": True}
+        self.assertEqual(ContextAssembler().assemble([whole_class], [dependency]), [whole_class])
+
+    def test_expansion_uses_selected_hits_and_reports_stage_counts(self):
+        store, embedder, router, reranker = MagicMock(), MagicMock(), MagicMock(), MagicMock()
+        store.get_repository.return_value = {"repo_summary": "test"}
+        candidates = [self.hit(i) for i in range(8)]
+        store.hybrid_search.return_value = candidates
+        store.fetch_context_neighbors.return_value = []
+        router.plan.return_value = QueryPlan("question", "question")
+        reranker.rerank.side_effect = lambda query, chunks, top_k: chunks[:top_k]
+        result = CodebaseRetriever(store, embedder=embedder, router=router, model_reranker=reranker).retrieve("question", "repo")
+        self.assertLessEqual(result.counts["final"], settings.RETRIEVAL_MAX_CONTEXT_CHUNKS)
+        self.assertEqual(result.counts["candidates"], 8)
+        self.assertEqual(result.counts["primary"], settings.RETRIEVAL_TOP_K)
+        self.assertEqual(set(store.fetch_context_neighbors.call_args.kwargs["file_paths"]),
+                         {c["file_path"] for c in result.chunks})
 
 
 class TestConversationalRAGFlow(unittest.TestCase):
