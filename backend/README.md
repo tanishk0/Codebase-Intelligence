@@ -31,7 +31,9 @@ The backend listens on `127.0.0.1:8000`. Vite development runs separately on por
 - `retrieval/chat_engine.py`: grounded cited answers, streaming, recent-turn memory, rolling summaries, and persistence.
 - `supabase_schema.sql`: complete idempotent schema for fresh installs.
 - `migrations/001_workspace_ownership.sql`: ownership and backend-only database access for existing installs.
-- `migrations/002_index_reliability.sql`: atomic staged publication, active-run-safe cleanup, and a shared NVIDIA request budget. Apply after migration 001 before starting this backend; the complete schema includes both.
+- `migrations/002_index_reliability.sql`: atomic staged publication, active-run-safe cleanup, and a shared NVIDIA request budget. Apply after migration 001 before starting this backend; the complete schema includes all migrations.
+
+- `migrations/003_failed_ingestion_cleanup.sql`: retain failed job errors and ownership while deleting never-indexed repositories after terminal failures. Apply after migration 002.
 
 ## Models and limits
 
