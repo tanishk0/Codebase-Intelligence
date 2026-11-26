@@ -468,7 +468,10 @@ export default function App() {
     setIsIngesting(true);
     setIngestError("");
     try {
-      const data = await ingestRepository({ repoUrl, branch, llmSummaries });
+      const queued = await ingestRepository({ repoUrl, branch, llmSummaries });
+      const data = queued.job_id
+        ? { ...queued, ...(await pollJobUntilFinished(queued.job_id)) }
+        : queued;
       await checkSystemHealth();
       await loadAllRepositories(data.repo_id);
       setIngestModalOpen(false);
