@@ -80,6 +80,31 @@ class TestWorkspaceAuthorization(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         store_cls.return_value.list_repositories.assert_called_once_with(owner_id="user-1")
 
+    @patch("main._verify_supabase_token", return_value={"id": "user-1"})
+    @patch("main.SupabaseVectorStore")
+    def test_repository_list_hides_pending_and_failed_empty_indexes(self, stores, _verify):
+        stores.return_value.list_repositories.return_value = [
+            {"id": "pending", "active_run_id": None, "chunk_count": 0},
+            {"id": "empty", "active_run_id": "run", "chunk_count": 0},
+            {"id": "ready", "active_run_id": "run", "chunk_count": 10},
+        ]
+        response = self.client.get("/api/repos", headers={"Authorization": "Bearer valid"})
+        self.assertEqual([r["id"] for r in response.json()["repos"]], ["ready"])
+
+    @patch("main._verify_supabase_token", return_value={"id": "user-1"})
+    @patch("main.IndexJobStore")
+    def test_failed_job_error_survives_repository_removal_and_stays_private(self, jobs, _verify):
+        jobs.return_value.get.return_value = {
+            "id": "job-1", "repo_id": None, "owner_id": "user-1", "status": "failed",
+            "error": "Embedding input rejected",
+        }
+        headers = {"Authorization": "Bearer valid"}
+        response = self.client.get("/api/jobs/job-1", headers=headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["job"]["error"], "Embedding input rejected")
+        jobs.return_value.get.return_value["owner_id"] = "other-user"
+        self.assertEqual(self.client.get("/api/jobs/job-1", headers=headers).status_code, 404)
+
     def test_chat_cannot_mix_repository_and_conversation(self):
         store = MagicMock()
         store.get_conversation.return_value = {"repo_id": "repo-1"}
