@@ -256,7 +256,7 @@ class TestRerankerAndContextAssembler(unittest.TestCase):
     def test_final_context_caps_primary_and_supporting_chunks(self):
         primary = [self.hit(i) for i in range(8)]
         headers = [{**self.hit(100 + i, f"f{i}.py", "class_header", 1, 3),
-                    "parent_class": f"C{i}"} for i in range(8)]
+                    "parent_class": f"C{i}", "rerank_score": 1.0} for i in range(8)]
         preambles = [self.hit(200 + i, f"f{i}.py", "module_preamble", 4, 5) for i in range(8)]
         dependencies = [{**self.hit(300 + i, f"dep{i}.py", "function"),
                          "is_dependency_neighbor": True} for i in range(4)]
@@ -284,7 +284,8 @@ class TestRerankerAndContextAssembler(unittest.TestCase):
     def test_supporting_context_respects_file_cap_and_existing_spans(self):
         primary = [self.hit(i, "shared.py", start=i * 10 + 10, end=i * 10 + 12) for i in range(3)]
         neighbors = [{**self.hit(99, "shared.py", "class_header", 1, 3), "parent_class": "C0"}]
-        self.assertEqual(len(ContextAssembler().assemble(primary, neighbors)), 3)
+        with patch.object(settings, "RETRIEVAL_MAX_CHUNKS_PER_FILE", 3):
+            self.assertEqual(len(ContextAssembler().assemble(primary, neighbors)), 3)
         whole_class = self.hit(1, "shared.py", "class", 1, 50)
         dependency = {**self.hit(2, "shared.py", "method", 10, 12), "is_dependency_neighbor": True}
         self.assertEqual(ContextAssembler().assemble([whole_class], [dependency]), [whole_class])
@@ -298,11 +299,57 @@ class TestRerankerAndContextAssembler(unittest.TestCase):
         router.plan.return_value = QueryPlan("question", "question")
         reranker.rerank.side_effect = lambda query, chunks, top_k: chunks[:top_k]
         result = CodebaseRetriever(store, embedder=embedder, router=router, model_reranker=reranker).retrieve("question", "repo")
-        self.assertLessEqual(result.counts["final"], settings.RETRIEVAL_MAX_CONTEXT_CHUNKS)
+        self.assertEqual(result.counts["final"], 8)
         self.assertEqual(result.counts["candidates"], 8)
-        self.assertEqual(result.counts["primary"], settings.RETRIEVAL_TOP_K)
+        self.assertEqual(result.counts["relevant"], 8)
+        self.assertEqual(result.counts["primary"], 8)
         self.assertEqual(set(store.fetch_context_neighbors.call_args.kwargs["file_paths"]),
                          {c["file_path"] for c in result.chunks})
+
+    def test_relevance_rejects_weak_hits_without_filling_a_quota(self):
+        hits = [{**self.hit(1), "rerank_score": 4.0},
+                {**self.hit(2), "rerank_score": -3.0},
+                {**self.hit(3), "rerank_score": -5.0}]
+        self.assertEqual([c["id"] for c in ContextAssembler().assemble(hits)], [1])
+        self.assertEqual(ContextAssembler().assemble(hits[1:]), [])
+
+    def test_many_relevant_hits_from_one_file_are_retained(self):
+        hits = [self.hit(i, "shared.py", start=i * 10, end=i * 10 + 2) for i in range(12)]
+        self.assertEqual(len(ContextAssembler().assemble(hits)), 12)
+
+    def test_unscored_or_weak_support_is_not_automatically_added(self):
+        hit = self.hit(1)
+        support = [{**self.hit(2, "f1.py", "class_header", 1, 3),
+                    "parent_class": "C1", "rerank_score": -5.0},
+                   {"file_path": "f1.py", "node_type": "module_preamble", "content": "import os"}]
+        self.assertEqual(ContextAssembler().assemble([hit], support), [hit])
+
+    def test_probability_scores_are_not_treated_as_logits(self):
+        client = MagicMock()
+        client.__enter__.return_value.post.return_value.status_code = 200
+        client.__enter__.return_value.post.return_value.json.return_value = {"rankings": [
+            {"index": 0, "relevance_score": 0.9}, {"index": 1, "relevance_score": 0.1},
+        ]}
+        with patch("retrieval.reranker.httpx.Client", return_value=client):
+            ranked = NvidiaCrossEncoderReranker(api_key="key").rerank("question", [self.hit(1), self.hit(2)])
+        self.assertEqual([c["id"] for c in NvidiaCrossEncoderReranker.relevant(ranked)], [1])
+        self.assertEqual(ranked[1]["rerank_relevance"], 0.1)
+
+    def test_support_is_scored_against_the_query_before_assembly(self):
+        store, embedder, router, reranker = MagicMock(), MagicMock(), MagicMock(), MagicMock()
+        store.get_repository.return_value = {"repo_summary": "test"}
+        store.hybrid_search.return_value = [self.hit(1)]
+        store.fetch_context_neighbors.return_value = [
+            {**self.hit(2, "f1.py", "class_header", 1, 3), "parent_class": "C1"}
+        ]
+        router.plan.return_value = QueryPlan("question", "question")
+        reranker.rerank.side_effect = [[self.hit(1)], [{**store.fetch_context_neighbors.return_value[0], "rerank_score": -5.0}]]
+        result = CodebaseRetriever(store, embedder=embedder, router=router, model_reranker=reranker).retrieve("question", "repo")
+        self.assertEqual(reranker.rerank.call_count, 2)
+        self.assertEqual(reranker.rerank.call_args.args[0], "question")
+        self.assertEqual([c["id"] for c in result.chunks], [1])
+        self.assertEqual(result.counts["support_candidates"], 1)
+        self.assertEqual(result.counts["support_relevant"], 0)
 
 
 class TestConversationalRAGFlow(unittest.TestCase):
@@ -353,7 +400,7 @@ class TestConversationalRAGFlow(unittest.TestCase):
             "It unwraps `decorated_definition` in `[ingestion/chunker.py:L150-L192]`."
         )
         mock_model_reranker = MagicMock()
-        mock_model_reranker.rerank.side_effect = lambda _query, chunks, top_k: chunks[:top_k]
+        mock_model_reranker.rerank.side_effect = lambda _query, chunks, top_k: [{**c, "rerank_score": 2.0} for c in chunks[:top_k]]
 
         retriever = CodebaseRetriever(
             vector_store=mock_store,
@@ -453,7 +500,7 @@ class TestConversationalRAGFlow(unittest.TestCase):
         mock_llm = MagicMock()
         mock_llm.stream.return_value = iter(["See ", "`[main.py:L1-L10]`."])
         mock_reranker = MagicMock()
-        mock_reranker.rerank.side_effect = lambda _q, chunks, top_k: chunks[:top_k]
+        mock_reranker.rerank.side_effect = lambda _q, chunks, top_k: [{**c, "rerank_score": 2.0} for c in chunks[:top_k]]
 
         retriever = CodebaseRetriever(
             vector_store=mock_store,
