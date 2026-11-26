@@ -32,10 +32,12 @@ class Settings(BaseSettings):
 
     # Retrieval defaults
     RETRIEVAL_CANDIDATE_POOL: int = 40
-    RETRIEVAL_TOP_K: int = 4
-    RETRIEVAL_MAX_CONTEXT_CHUNKS: int = 6
-    RETRIEVAL_MAX_SUPPORTING_CHUNKS: int = 2
-    RETRIEVAL_MAX_CHUNKS_PER_FILE: int = 3
+    RETRIEVAL_MIN_RELEVANCE: float = 0.5
+    # Optional operational ceilings; relevance determines the default result count.
+    RETRIEVAL_TOP_K: int | None = None
+    RETRIEVAL_MAX_CONTEXT_CHUNKS: int | None = None
+    RETRIEVAL_MAX_SUPPORTING_CHUNKS: int | None = None
+    RETRIEVAL_MAX_CHUNKS_PER_FILE: int | None = None
     RETRIEVAL_CONTEXT_TOKEN_BUDGET: int = 6_000
 
     # Background indexing jobs
