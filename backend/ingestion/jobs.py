@@ -19,7 +19,7 @@ def retryable_error(error: Exception) -> bool:
     } or code.startswith("08")
 
 _JOB_COLUMNS = (
-    "id,repo_id,kind,status,repo_url,branch,llm_summaries,base_run_id,target_run_id,"
+    "id,repo_id,owner_id,kind,status,repo_url,branch,llm_summaries,base_run_id,target_run_id,"
     "stats,error,attempt,worker_id,requested_at,started_at,finished_at,heartbeat_at,lease_expires_at"
 )
 
@@ -62,8 +62,12 @@ class IndexJobStore:
         The partial unique index on (repo_id) where status in ('queued','running') is what
         makes this idempotent across processes, so double-clicking "sync" cannot start two runs.
         """
+        repos = self.client.table("repositories").select("owner_id").eq("id", repo_id).execute().data or []
+        if not repos:
+            raise ValueError("Repository no longer exists.")
         payload = {
             "repo_id": repo_id,
+            "owner_id": repos[0].get("owner_id"),
             "repo_url": repo_url,
             "branch": branch,
             "kind": kind,
@@ -159,10 +163,18 @@ class IndexJobStore:
     def fail(self, job_id: str, error: str, *, worker_id: str, attempt: int,
              retry: bool = False) -> bool:
         requeue = retry and attempt < MAX_ATTEMPTS
-        return self._claim_update(job_id, worker_id, attempt, {
+        updated = self._claim_update(job_id, worker_id, attempt, {
             "status": "queued" if requeue else "failed", "error": (error or "")[:2000],
             "finished_at": None if requeue else _iso(_utc_now()), "lease_expires_at": None,
         })
+        if updated and not requeue:
+            self._discard_empty_repository(job_id, worker_id, attempt)
+        return updated
+
+    def _discard_empty_repository(self, job_id: str, worker_id: str, attempt: int) -> None:
+        self.client.rpc("discard_empty_repository", {
+            "p_job_id": job_id, "p_worker_id": worker_id, "p_attempt": attempt,
+        }).execute()
 
     def sweep_expired(self) -> dict[str, int]:
         """Recheck status, expiry, and attempt inside each atomic UPDATE."""
@@ -175,6 +187,8 @@ class IndexJobStore:
             "status": "failed", "finished_at": cutoff, "lease_expires_at": None,
             "error": "Job lease expired and retry limit was reached.",
         }).eq("status", "running").lt("lease_expires_at", cutoff).gte("attempt", MAX_ATTEMPTS).execute()
+        for row in failed.data or []:
+            self._discard_empty_repository(row["id"], row["worker_id"], row["attempt"])
         return {"requeued": len(requeued.data or []), "failed": len(failed.data or [])}
 
 
