@@ -1,7 +1,7 @@
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -88,12 +88,18 @@ class TestWorkspaceAuthorization(unittest.TestCase):
             main.authorize_chat(store, main.ChatRequest(message="Explain", repo_id="repo-2", conversation_id="conv-1"), main.AuthContext(user_id="user-1"))
         self.assertEqual(error.exception.status_code, 400)
 
-    @patch("main._verify_supabase_token", return_value={"id": "user-1"})
-    @patch("main._execute_ingest", return_value={"repo_id": "repo-1"})
-    def test_ingestion_uses_verified_owner(self, ingest, _verify):
-        response = self.client.post("/api/ingest", json={"repo_url": "local"}, headers={"Authorization": "Bearer valid", "X-User-Id": "other"})
-        self.assertEqual(response.status_code, 200, response.text)
-        ingest.assert_called_once_with("local", None, False, "user-1")
+    def test_ingestion_queues_a_durable_job_for_the_verified_owner(self):
+        with patch("main._verify_supabase_token", return_value={"id": "user-1"}), \
+             patch("main.SupabaseVectorStore") as store, patch("main.IndexJobStore") as jobs, \
+             patch("main._claim_and_run_once", new_callable=AsyncMock), patch("main._execute_ingest") as ingest:
+            store.return_value.get_or_create_repository.return_value = "repo-1"
+            jobs.return_value.enqueue.return_value = {"id": "job-1", "repo_id": "repo-1", "status": "queued", "kind": "full"}
+            response = self.client.post("/api/ingest", json={"repo_url": "local"}, headers={"Authorization": "Bearer valid", "X-User-Id": "other"})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["job_id"], "job-1")
+            store.return_value.get_or_create_repository.assert_called_once_with(main.LOCAL_REPO_URL, "main", "user-1")
+            jobs.return_value.enqueue.assert_called_once_with("repo-1", main.LOCAL_REPO_URL, "main", "full", False)
+            ingest.assert_not_called()
 
     def test_workspace_refresh_and_public_assets(self):
         self.assertEqual(self.client.get("/workspace").status_code, 200)
