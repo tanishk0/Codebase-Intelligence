@@ -50,6 +50,7 @@ class Query:
 class Database:
     def __init__(self, *rows):
         self.rows, self.before_update = list(rows), None
+        self.rpc = MagicMock()
 
     def table(self, _name):
         return Query(self)
@@ -63,11 +64,13 @@ def job(attempt=1, expired=False):
 class TestJobClaims(unittest.TestCase):
     def test_stale_worker_cannot_heartbeat_finish_or_fail_new_claim(self):
         row = job(attempt=2)
-        store = IndexJobStore(client=Database(row))
+        database = Database(row)
+        store = IndexJobStore(client=database)
         self.assertFalse(store.heartbeat("job-1", worker_id="worker-A", attempt=1))
         self.assertFalse(store.succeed("job-1", worker_id="worker-A", attempt=1))
         self.assertFalse(store.fail("job-1", "stale", worker_id="worker-A", attempt=1))
         self.assertEqual(row["status"], "running")
+        database.rpc.assert_not_called()
 
     def test_expired_claim_cannot_resurrect_itself(self):
         row = job(expired=True)
@@ -89,8 +92,17 @@ class TestJobClaims(unittest.TestCase):
     def test_retryable_failure_is_bounded_by_claim_attempt(self):
         for attempt, expected in ((1, "queued"), (2, "failed")):
             row = job(attempt=attempt)
-            IndexJobStore(client=Database(row)).fail("job-1", "timeout", worker_id="worker-B", attempt=attempt, retry=True)
+            database = Database(row)
+            IndexJobStore(client=database).fail("job-1", "timeout", worker_id="worker-B", attempt=attempt, retry=True)
             self.assertEqual(row["status"], expected)
+            self.assertEqual(database.rpc.call_count, int(expected == "failed"))
+
+    def test_permanent_failure_requests_fenced_empty_repository_cleanup(self):
+        database = Database(job())
+        IndexJobStore(client=database).fail("job-1", "chunking failed", worker_id="worker-B", attempt=1)
+        database.rpc.assert_called_once_with("discard_empty_repository", {
+            "p_job_id": "job-1", "p_worker_id": "worker-B", "p_attempt": 1,
+        })
 
 
 class TestWorkerFailures(unittest.IsolatedAsyncioTestCase):
