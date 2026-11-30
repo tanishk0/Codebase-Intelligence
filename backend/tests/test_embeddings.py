@@ -10,7 +10,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from ingestion.chunker import CodeChunk
-from ingestion.embedder import EmbeddedChunk, EmbeddingError, NvidiaEmbedder, RateLimiter, parse_retry_after
+from ingestion.embedder import EmbeddedChunk, EmbeddingError, VoyageEmbedder, RateLimiter, parse_retry_after
 from ingestion.loader import LoadedFile
 from ingestion.vector_store import SupabaseVectorStore
 
@@ -24,12 +24,12 @@ def make_response(status: int, data: list | None = None, headers: dict | None = 
     return resp
 
 
-def make_embedder(**overrides) -> tuple[NvidiaEmbedder, list[float]]:
+def make_embedder(**overrides) -> tuple[VoyageEmbedder, list[float]]:
     """Embedder with no real sleeping and no rate limiting; returns it plus a list recording sleeps."""
     sleeps: list[float] = []
     kwargs = dict(
-        api_key="nvapi-test-key",
-        base_url="https://integrate.api.nvidia.com/v1",
+        api_key="voyage-test-key",
+        base_url="https://api.voyageai.com/v1",
         model="test-model",
         dimensions=2,
         batch_size=2,
@@ -38,10 +38,10 @@ def make_embedder(**overrides) -> tuple[NvidiaEmbedder, list[float]]:
         sleep=sleeps.append,
     )
     kwargs.update(overrides)
-    return NvidiaEmbedder(**kwargs), sleeps
+    return VoyageEmbedder(**kwargs), sleeps
 
 
-class TestNvidiaEmbedder(unittest.TestCase):
+class TestVoyageEmbedder(unittest.TestCase):
     @patch("ingestion.embedder.httpx.Client")
     def test_embed_chunks_batches_and_preserves_order(self, mock_client_cls: MagicMock) -> None:
         client = mock_client_cls.return_value.__enter__.return_value
@@ -57,8 +57,34 @@ class TestNvidiaEmbedder(unittest.TestCase):
         self.assertEqual([e.embedding for e in embedded], [[0.1, 0.1], [0.2, 0.2], [0.3, 0.3]])
         self.assertEqual([e.chunk.file_path for e in embedded], ["a.py", "b.py", "c.py"])
         payload = client.post.call_args_list[0].kwargs["json"]
-        self.assertEqual(payload["input_type"], "passage")
-        self.assertEqual(payload["dimensions"], 2)
+        self.assertEqual(payload["input_type"], "document")
+        self.assertEqual(payload["output_dimension"], 2)
+        self.assertEqual(payload["output_dtype"], "float")
+        self.assertFalse(payload["truncation"])
+        self.assertNotIn("truncate", payload)
+        self.assertNotIn("dimensions", payload)
+        self.assertEqual(client.post.call_args.args[0], "https://api.voyageai.com/v1/embeddings")
+
+    def test_index_must_use_the_same_model_and_dimensions(self):
+        embedder, _ = make_embedder()
+        embedder.check_index({"embed_model": "test-model", "embedding_dim": 2})
+        for metadata in ({}, {"embed_model": "nvidia/old-model", "embedding_dim": 2},
+                         {"embed_model": "test-model", "embedding_dim": 1024}):
+            with self.subTest(metadata=metadata), self.assertRaisesRegex(ValueError, "Reindex"):
+                embedder.check_index(metadata)
+
+    @patch("ingestion.embedder.settings")
+    def test_default_configuration_uses_voyage_credentials_and_separate_limiter(self, settings):
+        settings.VOYAGE_API_KEY = "voyage-key"
+        settings.VOYAGE_BASE_URL = "https://api.voyageai.com/v1"
+        settings.VOYAGE_EMBED_MODEL = "voyage-code-4"
+        settings.VOYAGE_REQUESTS_PER_MINUTE = 3
+        settings.EMBEDDING_DIMENSIONS = 1024
+        with patch("ingestion.embedder.shared_rate_limiter") as limiter:
+            embedder = VoyageEmbedder()
+        self.assertEqual((embedder.api_key, embedder.model, embedder.dimensions),
+                         ("voyage-key", "voyage-code-4", 1024))
+        limiter.assert_called_once_with("voyage", 3, reserved_interactive_rpm=1, api_key="voyage-key")
 
     @patch("ingestion.embedder.httpx.Client")
     def test_embed_query_uses_query_input_type(self, mock_client_cls: MagicMock) -> None:
@@ -72,7 +98,7 @@ class TestNvidiaEmbedder(unittest.TestCase):
     @patch("ingestion.embedder.httpx.Client")
     def test_permanent_errors_fail_fast_without_retry(self, mock_client_cls: MagicMock) -> None:
         client = mock_client_cls.return_value.__enter__.return_value
-        for status in (400, 401, 410):
+        for status in (400, 401, 410, 422):
             client.post.reset_mock()
             client.post.return_value = make_response(status)
             embedder, sleeps = make_embedder()
@@ -269,6 +295,17 @@ class TestSupabaseVectorStore(unittest.TestCase):
         self.assertEqual(self.store.last_sync_stats["deleted_files"], 1)
         self.assertEqual(self.rpc_calls("publish_index_run")[0]["p_metadata"]["chunk_count"], 3)
         self.assertFalse(self.rpc_calls("replace_file_chunks"))
+
+    def test_model_change_reembeds_unchanged_files_instead_of_copying_old_vectors(self):
+        from ingestion.chunker import TreeSitterChunker
+        self.previous({"a.py": "def a(): return 1"})
+        self.store.get_repository.return_value["embed_model"] = "nvidia/old-model"
+        files = [LoadedFile("a.py", "def a(): return 1", ".py", 17)]
+        chunks = TreeSitterChunker().chunk_all(files)
+        self.index(chunks, files=files)
+        self.assertFalse(self.rpc_calls("copy_chunks_to_run"))
+        self.assertEqual(len(self.embedder.iter_embedded_chunks.call_args.args[0]), len(chunks))
+        self.assertEqual(self.rpc_calls("publish_index_run")[0]["p_metadata"]["embed_model"], "test-model")
 
     def test_new_incoming_dependency_invalidates_a_previously_isolated_file(self):
         from ingestion.chunker import TreeSitterChunker
