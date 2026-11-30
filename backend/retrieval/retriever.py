@@ -2,7 +2,7 @@ from dataclasses import dataclass, field
 import time
 from typing import Any
 from config import settings
-from ingestion.embedder import VoyageEmbedder
+from ingestion.embedder import Embedder
 from ingestion.vector_store import SupabaseVectorStore
 from retrieval.llm import NvidiaChatClient
 from retrieval.query_router import QueryPlan, QueryRouter
@@ -61,7 +61,7 @@ class CodebaseRetriever:
     def __init__(
         self,
         vector_store: SupabaseVectorStore,
-        embedder: VoyageEmbedder | None = None,
+        embedder: Embedder | None = None,
         llm_client: NvidiaChatClient | None = None,
         router: QueryRouter | None = None,
         model_reranker: NvidiaCrossEncoderReranker | None = None,
@@ -69,7 +69,7 @@ class CodebaseRetriever:
         candidate_pool: int | None = None,
     ) -> None:
         self.store = vector_store
-        self.embedder = embedder or VoyageEmbedder()
+        self.embedder = embedder or Embedder()
         self.router = router or QueryRouter(llm_client=llm_client)
         self.model_reranker = model_reranker or NvidiaCrossEncoderReranker()
         self.assembler = assembler or ContextAssembler()
