@@ -86,6 +86,7 @@ def shared_rate_limiter(
     name: str,
     requests_per_minute: int,
     reserved_interactive_rpm: int | None = None,
+    api_key: str | None = None,
 ) -> RateLimiter:
     """Returns a process-wide thread-safe limiter per provider."""
     with _SHARED_LIMITERS_LOCK:
@@ -96,8 +97,9 @@ def shared_rate_limiter(
                 if reserved_interactive_rpm is not None
                 else settings.NVIDIA_INTERACTIVE_RESERVED_RPM
             )
-            shared_key = hashlib.sha256(settings.NVIDIA_API_KEY.encode()).hexdigest() if (
-                settings.SUPABASE_URL and settings.SUPABASE_KEY and settings.NVIDIA_API_KEY
+            provider_key = settings.NVIDIA_API_KEY if api_key is None else api_key
+            shared_key = hashlib.sha256(provider_key.encode()).hexdigest() if (
+                settings.SUPABASE_URL and settings.SUPABASE_KEY and provider_key
             ) else None
             limiter = RateLimiter(requests_per_minute, reserved_interactive_rpm=reserved, shared_key=shared_key)
             _SHARED_LIMITERS[name] = limiter
@@ -121,8 +123,8 @@ def parse_retry_after(value: str | None) -> float | None:
         return None
 
 
-class NvidiaEmbedder:
-    """Generates vector embeddings for code chunks and search queries via NVIDIA NIM API."""
+class VoyageEmbedder:
+    """Generates vector embeddings for code chunks and search queries via the Voyage API."""
 
     def __init__(
         self,
@@ -137,24 +139,30 @@ class NvidiaEmbedder:
         sleep: Callable[[float], None] = time.sleep,
         rate_limiter: RateLimiter | None = None,
     ) -> None:
-        self.api_key = api_key if api_key is not None else settings.NVIDIA_API_KEY
+        self.api_key = api_key if api_key is not None else settings.VOYAGE_API_KEY
         if not self.api_key:
-            raise ValueError("NVIDIA_API_KEY is missing. Set it in your .env file.")
+            raise ValueError("VOYAGE_API_KEY is missing. Set it in your .env file.")
 
-        self.base_url = (base_url or settings.NVIDIA_BASE_URL).rstrip("/")
-        self.model = model or settings.NVIDIA_EMBED_MODEL
+        self.base_url = (base_url or settings.VOYAGE_BASE_URL).rstrip("/")
+        self.model = model or settings.VOYAGE_EMBED_MODEL
         self.dimensions = dimensions or settings.EMBEDDING_DIMENSIONS
         self.batch_size = batch_size or settings.EMBED_BATCH_SIZE
         self.max_retries = max_retries
         self.timeout = timeout
         self._sleep = sleep
-        rpm = requests_per_minute if requests_per_minute is not None else settings.NVIDIA_REQUESTS_PER_MINUTE
+        rpm = requests_per_minute if requests_per_minute is not None else settings.VOYAGE_REQUESTS_PER_MINUTE
         if rate_limiter is not None:
             self.rate_limiter = rate_limiter
         elif requests_per_minute is None and sleep is time.sleep:
-            self.rate_limiter = shared_rate_limiter("nvidia_nim", rpm)
+            self.rate_limiter = shared_rate_limiter("voyage", rpm, reserved_interactive_rpm=1, api_key=self.api_key)
         else:
             self.rate_limiter = RateLimiter(rpm, sleep=sleep)
+
+    def check_index(self, repository: dict) -> None:
+        """Reject vectors from a different model, even when dimensions match."""
+        if (repository.get("embed_model") != self.model
+                or repository.get("embedding_dim") != self.dimensions):
+            raise ValueError("Reindex this repository with the configured Voyage embedding model before searching.")
 
     def _backoff(self, attempt: int, response: httpx.Response | None = None) -> float:
         retry_after = parse_retry_after(response.headers.get("Retry-After")) if response is not None else None
@@ -180,10 +188,10 @@ class NvidiaEmbedder:
         payload = {
             "input": safe_texts,
             "model": self.model,
-            "input_type": input_type,
-            "dimensions": self.dimensions,
-            "encoding_format": "float",
-            "truncate": "END",
+            "input_type": "document" if input_type == "passage" else "query",
+            "output_dimension": self.dimensions,
+            "output_dtype": "float",
+            "truncation": False,
         }
 
         priority: Literal["interactive", "background"] = "interactive" if input_type == "query" else "background"
