@@ -1,10 +1,10 @@
 # Arcline / Codebase Copilot
 
-Arcline indexes a GitHub repository and answers questions about its code with file and line citations. The application consists of a React/Vite frontend and a Python/FastAPI backend using Voyage AI embeddings, NVIDIA NIM, and Supabase Postgres/pgvector.
+Arcline indexes a GitHub repository and answers questions about its code with file and line citations. The application consists of a React/Vite frontend and a Python/FastAPI backend using configurable Voyage AI or NVIDIA embeddings, NVIDIA NIM, and Supabase Postgres/pgvector.
 
 ## Setup
 
-Requirements: Python 3.11+, uv, Node.js/npm, Git, a Supabase project running Postgres 15+, Voyage AI API access for embeddings, and NVIDIA API access for reranking and chat.
+Requirements: Python 3.11+, uv, Node.js/npm, Git, a Supabase project running Postgres 15+, NVIDIA API access for chat/reranking, and an API key for your selected embedding provider (Voyage or NVIDIA).
 
 1. Copy `.env.example` to `.env` at the repository root and fill in the credentials. `SUPABASE_KEY` must be a backend secret/service-role key. `SUPABASE_ANON_KEY` is a separate public publishable/anon key used for sign-in.
 2. For a new database, run `backend/supabase_schema.sql` in Supabase's SQL Editor. For an existing database, run `backend/migrations/001_workspace_ownership.sql` then `backend/migrations/002_index_reliability.sql` and `backend/migrations/003_failed_ingestion_cleanup.sql` before starting this version.
@@ -27,13 +27,13 @@ Requirements: Python 3.11+, uv, Node.js/npm, Git, a Supabase project running Pos
 
 Open `http://localhost:5173`, sign in, and add a GitHub repository. Vite proxies `/api` to the backend on port 8000.
 
-Embeddings default to `voyage-code-4` with 1024 dimensions. Set `VOYAGE_API_KEY` in your backend `.env`; keep `NVIDIA_API_KEY` for chat and reranking. `VOYAGE_REQUESTS_PER_MINUTE` defaults conservatively to 3; set it to your dashboard quota. Existing NVIDIA indexes must be reindexed before searching. The model change forces a full rebuild on the next sync; no database migration is needed for this switch.
+Select embeddings in the root `.env` with `EMBEDDING_PROVIDER=voyage` (default) or `EMBEDDING_PROVIDER=nvidia`. Voyage uses `VOYAGE_API_KEY`, `VOYAGE_EMBED_MODEL=voyage-code-4`, and `VOYAGE_REQUESTS_PER_MINUTE` (default 3). NVIDIA uses `NVIDIA_API_KEY`, `NVIDIA_EMBED_MODEL=nvidia/nemotron-3.5-embed-8b`, and the same NVIDIA request budget as chat/reranking. Both request 1024-dimensional vectors. Keep `NVIDIA_API_KEY` for chat and reranking regardless of the embedding provider. Restart the backend after changing `.env`, then reindex repositories when changing embedding models. Old vectors remain active until the rebuild succeeds, but incompatible indexes cannot be searched. Provider errors are returned directly; switching providers is explicit. No new database migration is needed. Voyage token-per-minute limits still apply; the request limiter controls RPM only.
 
 For a production frontend build, run `npm run build` in `frontend`, then start the backend. It serves the built application at `http://127.0.0.1:8000/` and `/workspace`. Update OAuth redirect URLs for that origin.
 
 ## How it works
 
-Git clone → safe text-file loading → Tree-sitter chunks and dependency analysis → summaries and Voyage embeddings → Supabase index.
+Git clone → safe text-file loading → Tree-sitter chunks and dependency analysis → summaries and embeddings → Supabase index.
 
 Questions → optional follow-up rewriting → semantic and BM25 search → reciprocal rank fusion → model reranking → headers and one-hop caller context → cited, streamed answer.
 
