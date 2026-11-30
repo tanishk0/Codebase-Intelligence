@@ -17,7 +17,7 @@ import uvicorn
 
 from config import BACKEND_DIR, ROOT_DIR, settings
 from ingestion.chunker import TreeSitterChunker
-from ingestion.embedder import NvidiaEmbedder
+from ingestion.embedder import VoyageEmbedder
 from ingestion.git_clone import RepoCloner, validate_github_url
 from ingestion.jobs import IndexJobStore, public_job, retryable_error
 from ingestion.loader import build_file_manifest, load_repository_files
@@ -40,7 +40,7 @@ _WORKER_ID = f"worker-{uuid.uuid4().hex[:8]}"
 def _execute_ingest(raw_url: str, branch: str | None = None, llm_summaries: bool = False, owner_id: str | None = None, *, job: dict[str, Any] | None = None) -> dict[str, Any]:
     """Loads files with SHA-256 hashes, chunks ASTs, and runs full or incremental indexing."""
     store = SupabaseVectorStore()
-    embedder = NvidiaEmbedder()
+    embedder = VoyageEmbedder()
     llm_client = NvidiaChatClient() if llm_summaries else None
     summarizer = RepoSummarizer(llm_client=llm_client)
     chunker = TreeSitterChunker()
@@ -150,7 +150,7 @@ async def _claim_and_run_once() -> None:
 async def _background_job_worker_loop() -> None:
     while True:
         await asyncio.sleep(settings.INDEX_JOB_POLL_SECONDS)
-        if settings.NVIDIA_API_KEY and settings.SUPABASE_URL and settings.SUPABASE_KEY:
+        if settings.VOYAGE_API_KEY and settings.SUPABASE_URL and settings.SUPABASE_KEY:
             await _claim_and_run_once()
 
 
@@ -158,7 +158,7 @@ async def _background_local_sync_loop() -> None:
     """Watches the local workspace and enqueues an incremental sync job when saved files change."""
     while True:
         await asyncio.sleep(15)
-        if not (settings.NVIDIA_API_KEY and settings.SUPABASE_URL and settings.SUPABASE_KEY):
+        if not (settings.VOYAGE_API_KEY and settings.SUPABASE_URL and settings.SUPABASE_KEY):
             continue
         try:
             store = SupabaseVectorStore()
@@ -385,6 +385,8 @@ def logout_user(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]
 def health_check() -> dict[str, Any]:
     """Checks environment credentials and Supabase table readiness for the UI banner."""
     issues: list[str] = []
+    if not settings.VOYAGE_API_KEY:
+        issues.append("VOYAGE_API_KEY is missing in .env")
     if not settings.NVIDIA_API_KEY:
         issues.append("NVIDIA_API_KEY is missing in .env")
     if not settings.SUPABASE_URL or not settings.SUPABASE_KEY:
@@ -404,7 +406,7 @@ def health_check() -> dict[str, Any]:
     return {
         "ok": len(issues) == 0 and db_ready,
         "db_ready": db_ready,
-        "embed_model": settings.NVIDIA_EMBED_MODEL,
+        "embed_model": settings.VOYAGE_EMBED_MODEL,
         "chat_model": settings.NVIDIA_CHAT_MODEL,
         "fast_model": settings.NVIDIA_FAST_MODEL,
         "issues": issues,
@@ -639,7 +641,7 @@ def chat_with_repo(req: ChatRequest, _auth: AuthContext = Depends(require_auth))
     try:
         store = SupabaseVectorStore()
         authorize_chat(store, req, _auth)
-        embedder = NvidiaEmbedder()
+        embedder = VoyageEmbedder()
         llm = NvidiaChatClient()
         retriever = CodebaseRetriever(vector_store=store, embedder=embedder, llm_client=llm)
         engine = ConversationalRAGEngine(retriever=retriever, llm_client=llm, vector_store=store)
@@ -686,7 +688,7 @@ def chat_with_repo_stream(req: ChatRequest, _auth: AuthContext = Depends(require
 
     store = SupabaseVectorStore()
     authorize_chat(store, req, _auth)
-    embedder = NvidiaEmbedder()
+    embedder = VoyageEmbedder()
     llm = NvidiaChatClient()
     retriever = CodebaseRetriever(vector_store=store, embedder=embedder, llm_client=llm)
     engine = ConversationalRAGEngine(retriever=retriever, llm_client=llm, vector_store=store)
