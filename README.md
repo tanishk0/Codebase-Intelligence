@@ -1,10 +1,10 @@
 # Arcline / Codebase Copilot
 
-Arcline indexes a GitHub repository and answers questions about its code with file and line citations. The application consists of a React/Vite frontend and a Python/FastAPI backend using NVIDIA NIM and Supabase Postgres/pgvector.
+Arcline indexes a GitHub repository and answers questions about its code with file and line citations. The application consists of a React/Vite frontend and a Python/FastAPI backend using Voyage AI embeddings, NVIDIA NIM, and Supabase Postgres/pgvector.
 
 ## Setup
 
-Requirements: Python 3.11+, uv, Node.js/npm, Git, a Supabase project running Postgres 15+, and NVIDIA API access to the configured embedding, reranking, and chat models.
+Requirements: Python 3.11+, uv, Node.js/npm, Git, a Supabase project running Postgres 15+, Voyage AI API access for embeddings, and NVIDIA API access for reranking and chat.
 
 1. Copy `.env.example` to `.env` at the repository root and fill in the credentials. `SUPABASE_KEY` must be a backend secret/service-role key. `SUPABASE_ANON_KEY` is a separate public publishable/anon key used for sign-in.
 2. For a new database, run `backend/supabase_schema.sql` in Supabase's SQL Editor. For an existing database, run `backend/migrations/001_workspace_ownership.sql` then `backend/migrations/002_index_reliability.sql` and `backend/migrations/003_failed_ingestion_cleanup.sql` before starting this version.
@@ -27,15 +27,17 @@ Requirements: Python 3.11+, uv, Node.js/npm, Git, a Supabase project running Pos
 
 Open `http://localhost:5173`, sign in, and add a GitHub repository. Vite proxies `/api` to the backend on port 8000.
 
+Embeddings default to `voyage-code-4` with 1024 dimensions. Set `VOYAGE_API_KEY` in your backend `.env`; keep `NVIDIA_API_KEY` for chat and reranking. `VOYAGE_REQUESTS_PER_MINUTE` defaults conservatively to 3; set it to your dashboard quota. Existing NVIDIA indexes must be reindexed before searching. The model change forces a full rebuild on the next sync; no database migration is needed for this switch.
+
 For a production frontend build, run `npm run build` in `frontend`, then start the backend. It serves the built application at `http://127.0.0.1:8000/` and `/workspace`. Update OAuth redirect URLs for that origin.
 
 ## How it works
 
-Git clone → safe text-file loading → Tree-sitter chunks and dependency analysis → summaries and NVIDIA embeddings → Supabase index.
+Git clone → safe text-file loading → Tree-sitter chunks and dependency analysis → summaries and Voyage embeddings → Supabase index.
 
 Questions → optional follow-up rewriting → semantic and BM25 search → reciprocal rank fusion → model reranking → headers and one-hop caller context → cited, streamed answer.
 
-Python, JavaScript, TypeScript, JSX, and TSX receive AST-aware parsing; other text files use line-based chunks. Full and incremental builds write isolated staging runs in bounded database batches, copying unchanged embeddings when possible. Publication atomically checks the previous index and worker claim before activating the new run. Initial ingestion and reindex jobs persist in Supabase with fenced leases, heartbeats, and bounded retries for transient database errors. NVIDIA request slots are coordinated through Supabase across processes and hosts; waiting background work does not reserve future interactive slots.
+Python, JavaScript, TypeScript, JSX, and TSX receive AST-aware parsing; other text files use line-based chunks. Full and incremental builds write isolated staging runs in bounded database batches, copying unchanged embeddings when possible. Publication atomically checks the previous index and worker claim before activating the new run. Initial ingestion and reindex jobs persist in Supabase with fenced leases, heartbeats, and bounded retries for transient database errors. Separate Voyage and NVIDIA request slots are coordinated through Supabase across processes and hosts; waiting background work does not reserve future interactive slots.
 
 The special `local` repository indexes only this checkout's `backend/` directory. While the backend runs, it checks registered local indexes every 15 seconds. Environment files and `.pem`/`.key` files are excluded from ingestion.
 
@@ -58,6 +60,6 @@ cd backend
 uv run python -m unittest discover -s tests -v
 ```
 
-The unit suite mocks external APIs. Live smoke scripts under `backend/tests/smoke_test_*.py` contact GitHub/NVIDIA/Supabase and may incur API usage. They are separate from unit verification.
+The unit suite mocks external APIs. Live smoke scripts under `backend/tests/smoke_test_*.py` contact GitHub/Voyage/NVIDIA/Supabase and may incur API usage. They are separate from unit verification.
 
 See `backend/README.md` for the module map and model settings.
