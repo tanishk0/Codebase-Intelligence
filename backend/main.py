@@ -386,7 +386,7 @@ def health_check() -> dict[str, Any]:
     """Checks environment credentials and Supabase table readiness for the UI banner."""
     issues: list[str] = []
     if not settings.embedding_api_key:
-        issues.append(f"{settings.EMBEDDING_PROVIDER.upper()}_API_KEY is missing in .env")
+        issues.append(f"{settings.embedding_key_name} is missing in .env")
     if not settings.NVIDIA_API_KEY:
         issues.append("NVIDIA_API_KEY is missing in .env")
     if not settings.SUPABASE_URL or not settings.SUPABASE_KEY:
