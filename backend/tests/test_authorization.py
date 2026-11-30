@@ -59,7 +59,7 @@ class TestWorkspaceAuthorization(unittest.TestCase):
             ("POST", "/api/chat", {"message": "Explain", "repo_id": "repo-1"}),
             ("POST", "/api/chat/stream", {"message": "Explain", "conversation_id": "conv-1"}),
         ]
-        with patch("main.NvidiaEmbedder") as embedder:
+        with patch("main.VoyageEmbedder") as embedder:
             for owner in ("user-2", None):
                 store.get_repository.return_value = {"id": "repo-1", "owner_id": owner}
                 for method, url, body in routes:
