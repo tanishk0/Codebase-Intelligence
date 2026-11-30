@@ -17,9 +17,13 @@ class Settings(BaseSettings):
     SUPABASE_ANON_KEY: str = ""
     NVIDIA_API_KEY: str = ""
 
-    # Embedding & LLM configuration (NVIDIA NIM)
+    # Voyage embeddings; NVIDIA chat and reranking
+    VOYAGE_API_KEY: str = ""
+    VOYAGE_BASE_URL: str = "https://api.voyageai.com/v1"
+    VOYAGE_EMBED_MODEL: str = "voyage-code-4"
+    VOYAGE_REQUESTS_PER_MINUTE: int = 3  # Raise to your dashboard quota
+
     NVIDIA_BASE_URL: str = "https://integrate.api.nvidia.com/v1"
-    NVIDIA_EMBED_MODEL: str = "nvidia/nemotron-3.5-embed-8b"
     NVIDIA_CHAT_MODEL: str = "nvidia/nemotron-3-ultra-550b-a55b"
     NVIDIA_FAST_MODEL: str = "nvidia/nemotron-3-ultra-550b-a55b"
     NVIDIA_RERANK_MODEL: str = "nvidia/llama-nemotron-rerank-vl-1b-v2"
