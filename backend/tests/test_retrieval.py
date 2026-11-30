@@ -10,7 +10,7 @@ if str(BACKEND_DIR) not in sys.path:
 from config import settings
 from ingestion.chunker import CodeChunk, TreeSitterChunker, build_search_text, split_identifier_tokens
 from ingestion.dependency import DependencyAnalyzer
-from ingestion.embedder import VoyageEmbedder
+from ingestion.embedder import Embedder
 from ingestion.loader import LoadedFile
 from ingestion.summarizer import RepoSummarizer, build_file_outline
 from ingestion.vector_store import SupabaseVectorStore
@@ -311,7 +311,7 @@ class TestRerankerAndContextAssembler(unittest.TestCase):
         store, router, reranker = MagicMock(), MagicMock(), MagicMock()
         store.get_repository.return_value = {"embed_model": "nvidia/old-model", "embedding_dim": 1024}
         router.plan.return_value = QueryPlan("question", "question")
-        embedder = VoyageEmbedder(api_key="test-key", requests_per_minute=0)
+        embedder = Embedder(provider="voyage", api_key="test-key", requests_per_minute=0)
         with patch.object(embedder, "embed_query") as embed_query:
             with self.assertRaisesRegex(ValueError, "Reindex"):
                 CodebaseRetriever(store, embedder=embedder, router=router,
