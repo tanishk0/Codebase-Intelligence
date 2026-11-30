@@ -6,7 +6,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from ingestion.chunker import CodeChunk, TreeSitterChunker
-from ingestion.embedder import VoyageEmbedder
+from ingestion.embedder import Embedder
 from ingestion.loader import load_repository_files
 from ingestion.vector_store import SupabaseVectorStore
 
@@ -20,9 +20,9 @@ def run_embeddings_smoke_test() -> None:
 
     print("2. Connecting to Supabase Vector Store...")
     store = SupabaseVectorStore()  # Raises early if SUPABASE_KEY is a publishable/anon key
-    embedder = VoyageEmbedder()
+    embedder = Embedder()
 
-    print("3. Embedding (Voyage AI) + indexing (Supabase) under a new run...")
+    print(f"3. Embedding ({embedder.provider}: {embedder.model}) + indexing (Supabase) under a new run...")
     repo_id = store.index_chunks(
         repo_url="https://github.com/local/codebase-copilot-smoke-test",
         chunks=sample_chunks,
