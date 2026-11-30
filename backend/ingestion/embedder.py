@@ -123,8 +123,8 @@ def parse_retry_after(value: str | None) -> float | None:
         return None
 
 
-class VoyageEmbedder:
-    """Generates vector embeddings for code chunks and search queries via the Voyage API."""
+class Embedder:
+    """Generates code and query vectors using the configured embedding provider."""
 
     def __init__(
         self,
@@ -138,23 +138,32 @@ class VoyageEmbedder:
         timeout: float = 30.0,
         sleep: Callable[[float], None] = time.sleep,
         rate_limiter: RateLimiter | None = None,
+        provider: Literal["voyage", "nvidia"] | None = None,
     ) -> None:
-        self.api_key = api_key if api_key is not None else settings.VOYAGE_API_KEY
+        self.provider = provider if provider is not None else settings.EMBEDDING_PROVIDER
+        if self.provider not in {"voyage", "nvidia"}:
+            raise ValueError("EMBEDDING_PROVIDER must be 'voyage' or 'nvidia'.")
+        prefix = self.provider.upper()
+        self.api_key = api_key if api_key is not None else getattr(settings, f"{prefix}_API_KEY")
         if not self.api_key:
-            raise ValueError("VOYAGE_API_KEY is missing. Set it in your .env file.")
+            raise ValueError(f"{prefix}_API_KEY is missing. Set it in your .env file.")
 
-        self.base_url = (base_url or settings.VOYAGE_BASE_URL).rstrip("/")
-        self.model = model or settings.VOYAGE_EMBED_MODEL
+        self.base_url = (base_url or getattr(settings, f"{prefix}_BASE_URL")).rstrip("/")
+        self.model = model or getattr(settings, f"{prefix}_EMBED_MODEL")
         self.dimensions = dimensions or settings.EMBEDDING_DIMENSIONS
         self.batch_size = batch_size or settings.EMBED_BATCH_SIZE
         self.max_retries = max_retries
         self.timeout = timeout
         self._sleep = sleep
-        rpm = requests_per_minute if requests_per_minute is not None else settings.VOYAGE_REQUESTS_PER_MINUTE
+        rpm = requests_per_minute if requests_per_minute is not None else getattr(settings, f"{prefix}_REQUESTS_PER_MINUTE")
         if rate_limiter is not None:
             self.rate_limiter = rate_limiter
         elif requests_per_minute is None and sleep is time.sleep:
-            self.rate_limiter = shared_rate_limiter("voyage", rpm, reserved_interactive_rpm=1, api_key=self.api_key)
+            self.rate_limiter = shared_rate_limiter(
+                "nvidia_nim" if self.provider == "nvidia" else "voyage", rpm,
+                reserved_interactive_rpm=settings.NVIDIA_INTERACTIVE_RESERVED_RPM if self.provider == "nvidia" else 1,
+                api_key=self.api_key,
+            )
         else:
             self.rate_limiter = RateLimiter(rpm, sleep=sleep)
 
@@ -162,7 +171,7 @@ class VoyageEmbedder:
         """Reject vectors from a different model, even when dimensions match."""
         if (repository.get("embed_model") != self.model
                 or repository.get("embedding_dim") != self.dimensions):
-            raise ValueError("Reindex this repository with the configured Voyage embedding model before searching.")
+            raise ValueError("Reindex this repository with the configured embedding model before searching.")
 
     def _backoff(self, attempt: int, response: httpx.Response | None = None) -> float:
         retry_after = parse_retry_after(response.headers.get("Retry-After")) if response is not None else None
@@ -193,6 +202,11 @@ class VoyageEmbedder:
             "output_dtype": "float",
             "truncation": False,
         }
+        if self.provider == "nvidia":
+            payload = {
+                "input": safe_texts, "model": self.model, "input_type": input_type,
+                "dimensions": self.dimensions, "encoding_format": "float", "truncate": "NONE",
+            }
 
         priority: Literal["interactive", "background"] = "interactive" if input_type == "query" else "background"
         for attempt in range(self.max_retries + 1):
