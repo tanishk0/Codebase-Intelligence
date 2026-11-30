@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add Hugging Face-hosted Nemotron 3 Embed 1B as a selectable provider using `HF_TOKEN`, feature extraction, retrieval prefixes, and normalized 1024-dimensional vectors. Include a live embedding-only smoke test.
+
 - Select Voyage or NVIDIA embeddings through `EMBEDDING_PROVIDER`, with provider-specific credentials, payloads, model names, health checks, and request budgets. Restart and reindex after changing models; switching is explicit.
 
 - Switch repository and query embeddings to Voyage `voyage-code-4` (1024 dimensions), with a separate request budget and checks against incompatible indexes. Set `VOYAGE_API_KEY` and reindex existing repositories; NVIDIA remains responsible for chat and reranking.
