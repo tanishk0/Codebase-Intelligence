@@ -10,6 +10,7 @@ if str(BACKEND_DIR) not in sys.path:
 from config import settings
 from ingestion.chunker import CodeChunk, TreeSitterChunker, build_search_text, split_identifier_tokens
 from ingestion.dependency import DependencyAnalyzer
+from ingestion.embedder import VoyageEmbedder
 from ingestion.loader import LoadedFile
 from ingestion.summarizer import RepoSummarizer, build_file_outline
 from ingestion.vector_store import SupabaseVectorStore
@@ -305,6 +306,18 @@ class TestRerankerAndContextAssembler(unittest.TestCase):
         self.assertEqual(result.counts["primary"], 8)
         self.assertEqual(set(store.fetch_context_neighbors.call_args.kwargs["file_paths"]),
                          {c["file_path"] for c in result.chunks})
+
+    def test_old_index_is_rejected_before_embedding_or_search(self):
+        store, router, reranker = MagicMock(), MagicMock(), MagicMock()
+        store.get_repository.return_value = {"embed_model": "nvidia/old-model", "embedding_dim": 1024}
+        router.plan.return_value = QueryPlan("question", "question")
+        embedder = VoyageEmbedder(api_key="test-key", requests_per_minute=0)
+        with patch.object(embedder, "embed_query") as embed_query:
+            with self.assertRaisesRegex(ValueError, "Reindex"):
+                CodebaseRetriever(store, embedder=embedder, router=router,
+                                  model_reranker=reranker).retrieve("question", "repo")
+        embed_query.assert_not_called()
+        store.hybrid_search.assert_not_called()
 
     def test_relevance_rejects_weak_hits_without_filling_a_quota(self):
         hits = [{**self.hit(1), "rerank_score": 4.0},
