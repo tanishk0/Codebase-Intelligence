@@ -27,9 +27,19 @@ Requirements: Python 3.11+, uv, Node.js/npm, Git, a Supabase project running Pos
 
 Open `http://localhost:5173`, sign in, and add a GitHub repository. Vite proxies `/api` to the backend on port 8000.
 
-Select embeddings in the root `.env` with `EMBEDDING_PROVIDER=voyage` (default) or `EMBEDDING_PROVIDER=nvidia`. Voyage uses `VOYAGE_API_KEY`, `VOYAGE_EMBED_MODEL=voyage-code-4`, and `VOYAGE_REQUESTS_PER_MINUTE` (default 3). NVIDIA uses `NVIDIA_API_KEY`, `NVIDIA_EMBED_MODEL=nvidia/nemotron-3.5-embed-8b`, and the same NVIDIA request budget as chat/reranking. Both request 1024-dimensional vectors. Keep `NVIDIA_API_KEY` for chat and reranking regardless of the embedding provider. Restart the backend after changing `.env`, then reindex repositories when changing embedding models. Old vectors remain active until the rebuild succeeds, but incompatible indexes cannot be searched. Provider errors are returned directly; switching providers is explicit. No new database migration is needed. Voyage token-per-minute limits still apply; the request limiter controls RPM only.
+Select embeddings in the root `.env` with `EMBEDDING_PROVIDER=voyage` (default), `nvidia`, or `huggingface`. Voyage uses `VOYAGE_API_KEY`, `VOYAGE_EMBED_MODEL=voyage-code-4`, and `VOYAGE_REQUESTS_PER_MINUTE` (default 3). NVIDIA uses `NVIDIA_API_KEY`, `NVIDIA_EMBED_MODEL=nvidia/nemotron-3.5-embed-8b`, and the same NVIDIA request budget as chat/reranking. Both request 1024-dimensional vectors. Keep `NVIDIA_API_KEY` for chat and reranking regardless of the embedding provider. Restart the backend after changing `.env`, then reindex repositories when changing embedding models. Old vectors remain active until the rebuild succeeds, but incompatible indexes cannot be searched. Provider errors are returned directly; switching providers is explicit. No new database migration is needed. Voyage token-per-minute limits still apply; the request limiter controls RPM only.
 
 For a production frontend build, run `npm run build` in `frontend`, then start the backend. It serves the built application at `http://127.0.0.1:8000/` and `/workspace`. Update OAuth redirect URLs for that origin.
+
+To try the Hugging Face-hosted Nemotron 3 Embed 1B, set:
+
+```env
+EMBEDDING_PROVIDER=huggingface
+HF_TOKEN=your-hugging-face-token
+HUGGINGFACE_EMBED_MODEL=nvidia/Nemotron-3-Embed-1B-BF16
+```
+
+Create a token at https://huggingface.co/settings/tokens with permission to call Inference Providers. Your Hugging Face account needs applicable inference credits/billing. Restart the backend, then reindex. The adapter uses feature extraction (vectors), not sentence-similarity scores, applies query/passage prefixes, and slices and normalizes the native 2048-dimensional vectors to the configured 1024 dimensions. No new database migration is needed. Test two sample documents and one query without database writes using `cd backend` then `.\.venv\Scripts\python.exe tests/smoke_test_huggingface.py`. This is an authenticated API test; it is not part of the unit suite.
 
 ## How it works
 
