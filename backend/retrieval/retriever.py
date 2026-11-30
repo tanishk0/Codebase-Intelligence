@@ -2,7 +2,7 @@ from dataclasses import dataclass, field
 import time
 from typing import Any
 from config import settings
-from ingestion.embedder import NvidiaEmbedder
+from ingestion.embedder import VoyageEmbedder
 from ingestion.vector_store import SupabaseVectorStore
 from retrieval.llm import NvidiaChatClient
 from retrieval.query_router import QueryPlan, QueryRouter
@@ -61,7 +61,7 @@ class CodebaseRetriever:
     def __init__(
         self,
         vector_store: SupabaseVectorStore,
-        embedder: NvidiaEmbedder | None = None,
+        embedder: VoyageEmbedder | None = None,
         llm_client: NvidiaChatClient | None = None,
         router: QueryRouter | None = None,
         model_reranker: NvidiaCrossEncoderReranker | None = None,
@@ -69,7 +69,7 @@ class CodebaseRetriever:
         candidate_pool: int | None = None,
     ) -> None:
         self.store = vector_store
-        self.embedder = embedder or NvidiaEmbedder()
+        self.embedder = embedder or VoyageEmbedder()
         self.router = router or QueryRouter(llm_client=llm_client)
         self.model_reranker = model_reranker or NvidiaCrossEncoderReranker()
         self.assembler = assembler or ContextAssembler()
@@ -124,6 +124,8 @@ class CodebaseRetriever:
                 repo_summary=repo_summary,
                 timings_ms={"route_ms": round(t_route, 1)},
             )
+
+        self.embedder.check_index(repo_meta)
 
         # 1. Unified hybrid search (keyword + semantic RRF) for every query
         t_emb_start = time.perf_counter()
