@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Switch repository and query embeddings to Voyage `voyage-code-4` (1024 dimensions), with a separate request budget and checks against incompatible indexes. Set `VOYAGE_API_KEY` and reindex existing repositories; NVIDIA remains responsible for chat and reranking.
+
 - Hide pending/empty repositories and remove failed first-time indexes while retaining private job errors; apply `backend/migrations/003_failed_ingestion_cleanup.sql`. Existing working indexes survive reindex failures.
 
 - Replace fixed retrieval quotas with a configurable relevance cutoff; score supporting context against the query, permit empty results, and expose relevance scores and retrieval-stage counts.
