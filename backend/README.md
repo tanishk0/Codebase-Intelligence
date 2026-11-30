@@ -22,7 +22,7 @@ The backend listens on `127.0.0.1:8000`. Vite development runs separately on por
 - `ingestion/chunker.py`: AST chunks for Python/JS/TS/JSX/TSX, symbol metadata, class headers, identifier splitting, and fallback text chunks.
 - `ingestion/dependency.py`: import, inheritance, and call relationships, including aliases and barrel resolution.
 - `ingestion/summarizer.py`: file/repository outlines and optional LLM-enriched summaries.
-- `ingestion/embedder.py`: configurable Voyage/NVIDIA embeddings with provider-specific request fields, request limits, and retries.
+- `ingestion/embedder.py`: configurable Voyage/NVIDIA/Hugging Face embeddings with provider-specific request fields, request limits, and retries.
 - `ingestion/vector_store.py`: Supabase storage, owner-specific repository identity, full-run activation, staged incremental builds, BM25/semantic search fusion, and conversation persistence.
 - `ingestion/jobs.py`: durable indexing jobs with atomic claims, fenced updates, transient-error retries, and expired-job recovery.
 - `retrieval/query_router.py`: follow-up rewriting, file/symbol hints, and retrieval skipping for greetings/meta questions. Code questions share one hybrid retrieval path.
@@ -63,3 +63,5 @@ uv run python tests/smoke_test_embeddings.py
 ```
 
 The embedding smoke test writes an ownerless maintenance index, which is deliberately absent from user workspaces.
+
+Hugging Face: select `EMBEDDING_PROVIDER=huggingface`, set `HF_TOKEN` with Inference Providers permissions, and use `HUGGINGFACE_EMBED_MODEL=nvidia/Nemotron-3-Embed-1B-BF16`. The adapter uses `/pipeline/feature-extraction`, query/passage prefixes, and L2 normalization after shortening vectors to 1024 dimensions. `HUGGINGFACE_REQUESTS_PER_MINUTE` defaults to 10; this is an app setting, not a provider quota. Restart and reindex after switching models. A live test without database writes is available at `tests/smoke_test_huggingface.py`. Live authentication and account balance are required; provider listing alone does not guarantee successful inference.
