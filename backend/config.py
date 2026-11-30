@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Literal
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -17,13 +18,15 @@ class Settings(BaseSettings):
     SUPABASE_ANON_KEY: str = ""
     NVIDIA_API_KEY: str = ""
 
-    # Voyage embeddings; NVIDIA chat and reranking
+    # Select embeddings independently of NVIDIA chat and reranking.
+    EMBEDDING_PROVIDER: Literal["voyage", "nvidia"] = "voyage"
     VOYAGE_API_KEY: str = ""
     VOYAGE_BASE_URL: str = "https://api.voyageai.com/v1"
     VOYAGE_EMBED_MODEL: str = "voyage-code-4"
     VOYAGE_REQUESTS_PER_MINUTE: int = 3  # Raise to your dashboard quota
 
     NVIDIA_BASE_URL: str = "https://integrate.api.nvidia.com/v1"
+    NVIDIA_EMBED_MODEL: str = "nvidia/nemotron-3.5-embed-8b"
     NVIDIA_CHAT_MODEL: str = "nvidia/nemotron-3-ultra-550b-a55b"
     NVIDIA_FAST_MODEL: str = "nvidia/nemotron-3-ultra-550b-a55b"
     NVIDIA_RERANK_MODEL: str = "nvidia/llama-nemotron-rerank-vl-1b-v2"
@@ -33,6 +36,14 @@ class Settings(BaseSettings):
     NVIDIA_REQUESTS_PER_MINUTE: int = 35  # Free tier is ~40 RPM; keep headroom
     NVIDIA_INTERACTIVE_RESERVED_RPM: int = 10  # Reserved RPM headroom for chat while background jobs run
     SUPABASE_BATCH_SIZE: int = 100
+
+    @property
+    def embedding_api_key(self) -> str:
+        return self.NVIDIA_API_KEY if self.EMBEDDING_PROVIDER == "nvidia" else self.VOYAGE_API_KEY
+
+    @property
+    def embedding_model(self) -> str:
+        return self.NVIDIA_EMBED_MODEL if self.EMBEDDING_PROVIDER == "nvidia" else self.VOYAGE_EMBED_MODEL
 
     # Retrieval defaults
     RETRIEVAL_CANDIDATE_POOL: int = 40
