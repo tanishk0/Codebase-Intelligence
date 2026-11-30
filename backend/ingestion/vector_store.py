@@ -17,7 +17,7 @@ from ingestion.chunker import (
     split_identifier_tokens,
 )
 from ingestion.dependency import DEPENDENCY_VERSION, DependencyAnalyzer
-from ingestion.embedder import EmbeddedChunk, VoyageEmbedder
+from ingestion.embedder import EmbeddedChunk, Embedder
 from ingestion.loader import LoadedFile, build_file_manifest
 from ingestion.summarizer import RepoSummarizer
 
@@ -235,7 +235,7 @@ class SupabaseVectorStore:
         self,
         repo_url: str,
         chunks: list[CodeChunk],
-        embedder: VoyageEmbedder | None = None,
+        embedder: Embedder | None = None,
         branch: str = "main",
         *,
         files: list[LoadedFile] | None = None,
@@ -247,7 +247,7 @@ class SupabaseVectorStore:
         job_claim: dict[str, Any] | None = None,
     ) -> str:
         """Builds an isolated run in bounded batches, then atomically publishes it."""
-        embedder = embedder or VoyageEmbedder()
+        embedder = embedder or Embedder()
         repo_id = self.get_or_create_repository(repo_url, branch, owner_id)
         existing = self.get_repository(repo_id) or {}
         old_run = existing.get("active_run_id") or None
@@ -505,11 +505,11 @@ class SupabaseVectorStore:
         self,
         query_text: str,
         repo_id: str | None = None,
-        embedder: VoyageEmbedder | None = None,
+        embedder: Embedder | None = None,
         match_count: int = 10,
     ) -> list[dict[str, Any]]:
         """Embeds a query and retrieves matching code chunks using unified hybrid search (keyword + semantic)."""
-        active_embedder = embedder or VoyageEmbedder()
+        active_embedder = embedder or Embedder()
         if not repo_id:
             raise ValueError("Select an indexed repository before searching.")
         active_embedder.check_index(self.get_repository(repo_id) or {})
