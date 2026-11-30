@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
+import math
 import threading
 import time
 from typing import Callable, Iterator, Literal
@@ -138,15 +139,16 @@ class Embedder:
         timeout: float = 30.0,
         sleep: Callable[[float], None] = time.sleep,
         rate_limiter: RateLimiter | None = None,
-        provider: Literal["voyage", "nvidia"] | None = None,
+        provider: Literal["voyage", "nvidia", "huggingface"] | None = None,
     ) -> None:
         self.provider = provider if provider is not None else settings.EMBEDDING_PROVIDER
-        if self.provider not in {"voyage", "nvidia"}:
-            raise ValueError("EMBEDDING_PROVIDER must be 'voyage' or 'nvidia'.")
+        if self.provider not in {"voyage", "nvidia", "huggingface"}:
+            raise ValueError("EMBEDDING_PROVIDER must be 'voyage', 'nvidia', or 'huggingface'.")
         prefix = self.provider.upper()
-        self.api_key = api_key if api_key is not None else getattr(settings, f"{prefix}_API_KEY")
+        key_name = "HF_TOKEN" if self.provider == "huggingface" else f"{prefix}_API_KEY"
+        self.api_key = api_key if api_key is not None else getattr(settings, key_name)
         if not self.api_key:
-            raise ValueError(f"{prefix}_API_KEY is missing. Set it in your .env file.")
+            raise ValueError(f"{key_name} is missing. Set it in your .env file.")
 
         self.base_url = (base_url or getattr(settings, f"{prefix}_BASE_URL")).rstrip("/")
         self.model = model or getattr(settings, f"{prefix}_EMBED_MODEL")
@@ -160,7 +162,7 @@ class Embedder:
             self.rate_limiter = rate_limiter
         elif requests_per_minute is None and sleep is time.sleep:
             self.rate_limiter = shared_rate_limiter(
-                "nvidia_nim" if self.provider == "nvidia" else "voyage", rpm,
+                "nvidia_nim" if self.provider == "nvidia" else self.provider, rpm,
                 reserved_interactive_rpm=settings.NVIDIA_INTERACTIVE_RESERVED_RPM if self.provider == "nvidia" else 1,
                 api_key=self.api_key,
             )
@@ -207,6 +209,12 @@ class Embedder:
                 "input": safe_texts, "model": self.model, "input_type": input_type,
                 "dimensions": self.dimensions, "encoding_format": "float", "truncate": "NONE",
             }
+        elif self.provider == "huggingface":
+            url = f"{self.base_url}/{self.model}/pipeline/feature-extraction"
+            payload = {
+                "inputs": [f"{'query' if input_type == 'query' else 'passage'}: {text}" for text in safe_texts],
+                "normalize": True, "truncate": False,
+            }
 
         priority: Literal["interactive", "background"] = "interactive" if input_type == "query" else "background"
         for attempt in range(self.max_retries + 1):
@@ -237,8 +245,23 @@ class Embedder:
                     f"Embedding API returned {response.status_code} for model '{self.model}': {response.text[:200]}"
                 )
 
-            items = sorted(response.json()["data"], key=lambda item: item["index"])
-            vectors = [item["embedding"] for item in items]
+            if self.provider == "huggingface":
+                vectors = response.json()
+                # Nemotron supports shorter vectors when sliced and L2-normalized.
+                if not isinstance(vectors, list) or any(
+                    not isinstance(v, list) or len(v) < self.dimensions
+                    or any(not isinstance(x, (int, float)) or not math.isfinite(x) for x in v)
+                    for v in vectors
+                ):
+                    raise EmbeddingError("Hugging Face must return one embedding vector per input, not similarity scores.")
+                vectors = [v[:self.dimensions] for v in vectors]
+                norms = [math.sqrt(sum(x * x for x in v)) for v in vectors]
+                if any(not math.isfinite(norm) or norm == 0 for norm in norms):
+                    raise EmbeddingError("Hugging Face returned an invalid embedding vector.")
+                vectors = [[x / norm for x in v] for v, norm in zip(vectors, norms)]
+            else:
+                items = sorted(response.json()["data"], key=lambda item: item["index"])
+                vectors = [item["embedding"] for item in items]
             if len(vectors) != len(texts):
                 raise EmbeddingError(f"Expected {len(texts)} embeddings, got {len(vectors)}")
             return vectors
