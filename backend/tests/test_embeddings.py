@@ -10,7 +10,8 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from ingestion.chunker import CodeChunk
-from ingestion.embedder import EmbeddedChunk, EmbeddingError, VoyageEmbedder, RateLimiter, parse_retry_after
+from config import Settings
+from ingestion.embedder import EmbeddedChunk, EmbeddingError, Embedder, RateLimiter, parse_retry_after
 from ingestion.loader import LoadedFile
 from ingestion.vector_store import SupabaseVectorStore
 
@@ -24,10 +25,11 @@ def make_response(status: int, data: list | None = None, headers: dict | None = 
     return resp
 
 
-def make_embedder(**overrides) -> tuple[VoyageEmbedder, list[float]]:
+def make_embedder(**overrides) -> tuple[Embedder, list[float]]:
     """Embedder with no real sleeping and no rate limiting; returns it plus a list recording sleeps."""
     sleeps: list[float] = []
     kwargs = dict(
+        provider="voyage",
         api_key="voyage-test-key",
         base_url="https://api.voyageai.com/v1",
         model="test-model",
@@ -38,10 +40,49 @@ def make_embedder(**overrides) -> tuple[VoyageEmbedder, list[float]]:
         sleep=sleeps.append,
     )
     kwargs.update(overrides)
-    return VoyageEmbedder(**kwargs), sleeps
+    return Embedder(**kwargs), sleeps
 
 
-class TestVoyageEmbedder(unittest.TestCase):
+class TestEmbedder(unittest.TestCase):
+    @patch("ingestion.embedder.httpx.Client")
+    def test_nvidia_uses_its_own_passage_and_query_payloads(self, mock_client_cls):
+        client = mock_client_cls.return_value.__enter__.return_value
+        client.post.return_value = make_response(200, [{"index": 0, "embedding": [0.9, 0.8]}])
+        embedder, _ = make_embedder(provider="nvidia", base_url="https://integrate.api.nvidia.com/v1")
+        for kind in ("passage", "query"):
+            self.assertEqual(embedder.embed_texts(["code"], input_type=kind), [[0.9, 0.8]])
+            self.assertEqual(client.post.call_args.kwargs["json"], {
+                "input": ["code"], "model": "test-model", "input_type": kind,
+                "dimensions": 2, "encoding_format": "float", "truncate": "NONE",
+            })
+            self.assertEqual(client.post.call_args.args[0], "https://integrate.api.nvidia.com/v1/embeddings")
+
+    def test_provider_selects_credentials_model_and_shared_budget(self):
+        for provider in ("nvidia", "voyage"):
+            config = Settings(_env_file=None, EMBEDDING_PROVIDER=provider,
+                              NVIDIA_API_KEY="nvidia-key", VOYAGE_API_KEY="voyage-key")
+            with self.subTest(provider=provider), patch("ingestion.embedder.settings", config), \
+                    patch("ingestion.embedder.shared_rate_limiter") as limiter:
+                embedder = Embedder()
+                self.assertEqual(embedder.provider, provider)
+                self.assertEqual(embedder.api_key, config.embedding_api_key)
+                self.assertEqual(embedder.model, config.embedding_model)
+                self.assertEqual(limiter.call_args.args[0], "nvidia_nim" if provider == "nvidia" else "voyage")
+                self.assertEqual(limiter.call_args.kwargs["api_key"], f"{provider}-key")
+                self.assertEqual(limiter.call_args.args[1], getattr(config, f"{provider.upper()}_REQUESTS_PER_MINUTE"))
+
+    def test_missing_selected_key_does_not_use_the_other_provider(self):
+        for provider in ("nvidia", "voyage"):
+            config = Settings(_env_file=None, NVIDIA_API_KEY="", VOYAGE_API_KEY="")
+            setattr(config, "VOYAGE_API_KEY" if provider == "nvidia" else "NVIDIA_API_KEY", "other-key")
+            with self.subTest(provider=provider), patch("ingestion.embedder.settings", config):
+                with self.assertRaisesRegex(ValueError, f"{provider.upper()}_API_KEY is missing"):
+                    Embedder(provider=provider)
+
+    def test_invalid_provider_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "EMBEDDING_PROVIDER"):
+            Embedder(provider="typo")
+
     @patch("ingestion.embedder.httpx.Client")
     def test_embed_chunks_batches_and_preserves_order(self, mock_client_cls: MagicMock) -> None:
         client = mock_client_cls.return_value.__enter__.return_value
@@ -75,13 +116,14 @@ class TestVoyageEmbedder(unittest.TestCase):
 
     @patch("ingestion.embedder.settings")
     def test_default_configuration_uses_voyage_credentials_and_separate_limiter(self, settings):
+        settings.EMBEDDING_PROVIDER = "voyage"
         settings.VOYAGE_API_KEY = "voyage-key"
         settings.VOYAGE_BASE_URL = "https://api.voyageai.com/v1"
         settings.VOYAGE_EMBED_MODEL = "voyage-code-4"
         settings.VOYAGE_REQUESTS_PER_MINUTE = 3
         settings.EMBEDDING_DIMENSIONS = 1024
         with patch("ingestion.embedder.shared_rate_limiter") as limiter:
-            embedder = VoyageEmbedder()
+            embedder = Embedder()
         self.assertEqual((embedder.api_key, embedder.model, embedder.dimensions),
                          ("voyage-key", "voyage-code-4", 1024))
         limiter.assert_called_once_with("voyage", 3, reserved_interactive_rpm=1, api_key="voyage-key")
