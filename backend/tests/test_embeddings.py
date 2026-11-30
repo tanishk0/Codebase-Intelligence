@@ -45,6 +45,32 @@ def make_embedder(**overrides) -> tuple[Embedder, list[float]]:
 
 class TestEmbedder(unittest.TestCase):
     @patch("ingestion.embedder.httpx.Client")
+    def test_huggingface_uses_vectors_task_prefixes_and_normalized_shortening(self, mock_client_cls):
+        client = mock_client_cls.return_value.__enter__.return_value
+        client.post.return_value = make_response(200)
+        client.post.return_value.json.return_value = [[3.0, 4.0, 12.0]]
+        embedder, _ = make_embedder(provider="huggingface", model="nvidia/Nemotron-3-Embed-1B-BF16",
+                                  base_url="https://router.huggingface.co/hf-inference/models")
+        for kind in ("passage", "query"):
+            self.assertEqual(embedder.embed_texts(["code"], input_type=kind), [[0.6, 0.8]])
+            self.assertEqual(client.post.call_args.kwargs["json"], {
+                "inputs": [f"{kind}: code"], "normalize": True, "truncate": False,
+            })
+            self.assertEqual(client.post.call_args.args[0],
+                             "https://router.huggingface.co/hf-inference/models/nvidia/Nemotron-3-Embed-1B-BF16/pipeline/feature-extraction")
+
+    @patch("ingestion.embedder.httpx.Client")
+    def test_huggingface_rejects_similarity_scores_and_malformed_vectors(self, mock_client_cls):
+        client = mock_client_cls.return_value.__enter__.return_value
+        client.post.return_value = make_response(200)
+        for response in ([0.9], [[1.0]], [[[1.0, 2.0]]], [[0, 0]], [[float('nan'), 1]], [], {"error": "failed"}):
+            with self.subTest(response=response):
+                client.post.return_value.json.return_value = response
+                embedder, _ = make_embedder(provider="huggingface")
+                with self.assertRaises(EmbeddingError):
+                    embedder.embed_query("query")
+
+    @patch("ingestion.embedder.httpx.Client")
     def test_nvidia_uses_its_own_passage_and_query_payloads(self, mock_client_cls):
         client = mock_client_cls.return_value.__enter__.return_value
         client.post.return_value = make_response(200, [{"index": 0, "embedding": [0.9, 0.8]}])
@@ -58,16 +84,16 @@ class TestEmbedder(unittest.TestCase):
             self.assertEqual(client.post.call_args.args[0], "https://integrate.api.nvidia.com/v1/embeddings")
 
     def test_provider_selects_credentials_model_and_shared_budget(self):
-        for provider in ("nvidia", "voyage"):
+        for provider in ("nvidia", "voyage", "huggingface"):
             config = Settings(_env_file=None, EMBEDDING_PROVIDER=provider,
-                              NVIDIA_API_KEY="nvidia-key", VOYAGE_API_KEY="voyage-key")
+                              NVIDIA_API_KEY="nvidia-key", VOYAGE_API_KEY="voyage-key", HF_TOKEN="huggingface-key")
             with self.subTest(provider=provider), patch("ingestion.embedder.settings", config), \
                     patch("ingestion.embedder.shared_rate_limiter") as limiter:
                 embedder = Embedder()
                 self.assertEqual(embedder.provider, provider)
                 self.assertEqual(embedder.api_key, config.embedding_api_key)
                 self.assertEqual(embedder.model, config.embedding_model)
-                self.assertEqual(limiter.call_args.args[0], "nvidia_nim" if provider == "nvidia" else "voyage")
+                self.assertEqual(limiter.call_args.args[0], "nvidia_nim" if provider == "nvidia" else provider)
                 self.assertEqual(limiter.call_args.kwargs["api_key"], f"{provider}-key")
                 self.assertEqual(limiter.call_args.args[1], getattr(config, f"{provider.upper()}_REQUESTS_PER_MINUTE"))
 
@@ -82,6 +108,12 @@ class TestEmbedder(unittest.TestCase):
     def test_invalid_provider_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "EMBEDDING_PROVIDER"):
             Embedder(provider="typo")
+
+    def test_huggingface_requires_its_token(self):
+        config = Settings(_env_file=None, HF_TOKEN="", NVIDIA_API_KEY="other-key", VOYAGE_API_KEY="other-key")
+        with patch("ingestion.embedder.settings", config):
+            with self.assertRaisesRegex(ValueError, "HF_TOKEN is missing"):
+                Embedder(provider="huggingface")
 
     @patch("ingestion.embedder.httpx.Client")
     def test_embed_chunks_batches_and_preserves_order(self, mock_client_cls: MagicMock) -> None:
