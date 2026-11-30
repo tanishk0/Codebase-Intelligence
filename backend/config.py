@@ -19,7 +19,11 @@ class Settings(BaseSettings):
     NVIDIA_API_KEY: str = ""
 
     # Select embeddings independently of NVIDIA chat and reranking.
-    EMBEDDING_PROVIDER: Literal["voyage", "nvidia"] = "voyage"
+    EMBEDDING_PROVIDER: Literal["voyage", "nvidia", "huggingface"] = "voyage"
+    HF_TOKEN: str = ""
+    HUGGINGFACE_BASE_URL: str = "https://router.huggingface.co/hf-inference/models"
+    HUGGINGFACE_EMBED_MODEL: str = "nvidia/Nemotron-3-Embed-1B-BF16"
+    HUGGINGFACE_REQUESTS_PER_MINUTE: int = 10  # Set to your account's quota
     VOYAGE_API_KEY: str = ""
     VOYAGE_BASE_URL: str = "https://api.voyageai.com/v1"
     VOYAGE_EMBED_MODEL: str = "voyage-code-4"
@@ -39,11 +43,15 @@ class Settings(BaseSettings):
 
     @property
     def embedding_api_key(self) -> str:
-        return self.NVIDIA_API_KEY if self.EMBEDDING_PROVIDER == "nvidia" else self.VOYAGE_API_KEY
+        return self.HF_TOKEN if self.EMBEDDING_PROVIDER == "huggingface" else getattr(self, f"{self.EMBEDDING_PROVIDER.upper()}_API_KEY")
+
+    @property
+    def embedding_key_name(self) -> str:
+        return "HF_TOKEN" if self.EMBEDDING_PROVIDER == "huggingface" else f"{self.EMBEDDING_PROVIDER.upper()}_API_KEY"
 
     @property
     def embedding_model(self) -> str:
-        return self.NVIDIA_EMBED_MODEL if self.EMBEDDING_PROVIDER == "nvidia" else self.VOYAGE_EMBED_MODEL
+        return getattr(self, f"{self.EMBEDDING_PROVIDER.upper()}_EMBED_MODEL")
 
     # Retrieval defaults
     RETRIEVAL_CANDIDATE_POOL: int = 40
