@@ -47,82 +47,103 @@ The application is branded **Arcline**; this repository is named **Codebase-Inte
 
 ## Who it helps
 
-| Audience | What Arcline helps you do |
-| --- | --- |
-| New engineers and interns | Find entry points, understand folder structure, and trace an implementation before asking a teammate. |
+| Audience                    | What Arcline helps you do                                                                             |
+| --------------------------- | ----------------------------------------------------------------------------------------------------- |
+| New engineers and interns   | Find entry points, understand folder structure, and trace an implementation before asking a teammate. |
 | Engineers sharing knowledge | Support a handover with cited explanations and revisit implementation details in saved conversations. |
-| Open source contributors | Locate modules and tests related to a change and learn the repository's conventions. |
-| Maintainers and reviewers | Explore dependencies, callers, configuration, and failure handling using indexed source as evidence. |
+| Open source contributors    | Locate modules and tests related to a change and learn the repository's conventions.                  |
+| Maintainers and reviewers   | Explore dependencies, callers, configuration, and failure handling using indexed source as evidence.  |
 
 Generated explanations should be checked against the cited source, especially before changing behavior.
 
 ## Features
 
-| Capability | Implementation |
-| --- | --- |
-| Repository chat with citations | Answers are prompted to reference retrieved file paths and line ranges and state when evidence is missing. |
-| Syntax-aware code chunks | Tree-sitter parses Python, JavaScript, TypeScript, JSX, and TSX; other text files use line-based chunks. |
-| Hybrid retrieval | Semantic vector search and BM25 keyword search are combined with reciprocal rank fusion. |
-| Model reranking | An NVIDIA cross-encoder reranks candidates and filters weak matches before context assembly. |
-| Dependency context | Import, inheritance, and call analysis supports expansion with headers and up to four one-hop callers. |
-| Multi-turn conversations | Follow-up rewriting, prior cited chunk carry-over, recent messages, and rolling summaries support continued discussion. |
-| Streaming answers | Server-Sent Events deliver retrieval metadata and answer tokens; the frontend can fall back to JSON chat. |
-| Incremental indexing | SHA-256 manifests identify changes, and unchanged embeddings can be reused in a staged replacement index. |
-| Durable indexing jobs | Supabase-backed jobs use atomic claims, leases, heartbeats, and bounded transient-error retries. |
-| User-owned workspaces | Google sign-in, verified Supabase Bearer tokens, and backend ownership checks protect workspace resources. |
-| Configurable embeddings | Choose Voyage AI, NVIDIA, or Hugging Face while keeping NVIDIA for chat and reranking. |
-| Local self-indexing | The special `local` source indexes this checkout's `backend/` directory and checks for changes every 15 seconds. |
+| Capability                     | Implementation                                                                                                          |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| Repository chat with citations | Answers are prompted to reference retrieved file paths and line ranges and state when evidence is missing.              |
+| Syntax-aware code chunks       | Tree-sitter parses Python, JavaScript, TypeScript, JSX, and TSX; other text files use line-based chunks.                |
+| Hybrid retrieval               | Semantic vector search and BM25 keyword search are combined with reciprocal rank fusion.                                |
+| Model reranking                | An NVIDIA cross-encoder reranks candidates and filters weak matches before context assembly.                            |
+| Dependency context             | Static import, inheritance, and call evidence supports expansion with relevant headers and one-hop callers.             |
+| Multi-turn conversations       | Follow-up rewriting, prior cited chunk carry-over, recent messages, and rolling summaries support continued discussion. |
+| Streaming answers              | Server-Sent Events deliver retrieval metadata and answer tokens; the frontend can fall back to JSON chat.               |
+| Incremental indexing           | SHA-256 manifests identify changes, and unchanged embeddings can be reused in a staged replacement index.               |
+| Durable indexing jobs          | Supabase-backed jobs use atomic claims, leases, heartbeats, and bounded transient-error retries.                        |
+| User-owned workspaces          | Google sign-in, verified Supabase Bearer tokens, and backend ownership checks protect workspace resources.              |
+| Configurable embeddings        | Choose Voyage AI, NVIDIA, or Hugging Face while keeping NVIDIA for chat and reranking.                                  |
+| Local self-indexing            | The special `local` source indexes this checkout's `backend/` directory and checks for changes every 15 seconds.        |
 
 ## How it works
 
 ![Arcline architecture: authenticated workspace, staged ingestion, Supabase storage, and hybrid retrieval into cited streaming answers.](docs/assets/arcline-architecture.svg)
 
-### 1. Authenticate and submit a repository
+### Repository ingestion
 
-The browser signs in with Google through Supabase Auth and attaches its access token to API requests. FastAPI verifies the token and uses the authenticated identity to authorize repository, conversation, message, and job access.
+Google sign-in supplies a Supabase session token; FastAPI verifies it and checks repository ownership. Submitting a public GitHub URL creates a durable indexing job. The worker shallow-clones the selected branch into a temporary directory, loads eligible text files, and hashes their contents. Sorted file selection keeps repeated runs consistent when source limits are reached.
 
-Submit an HTTPS GitHub repository URL and optionally a branch. If the branch is omitted, the cloner resolves the remote default branch. The backend creates or reuses the user's repository record, persists an indexing job, and returns job information for polling.
+### Chunking: preserve code structure
 
-### 2. Clone, load, and fingerprint files
+[The chunker](backend/ingestion/chunker.py) uses Tree-sitter for Python, JavaScript, TypeScript, JSX, and TSX. Classes up to **50 lines** stay together; larger classes are separated into headers, methods, and other members so fields between methods are preserved. Functions exceeding **120 lines** are split with **10-line overlap** and a continuation signature to retain context.
 
-The worker performs a shallow clone in a temporary directory. The loader reads eligible text files, rejects symlinks and paths outside the repository, applies directory and size filters, and calculates SHA-256 content hashes. Temporary clones are cleaned up after processing.
+Imports, constants, and other uncovered top-level code receive their own chunks. Other text formats use **60-line windows with 10-line overlap**. Each chunk retains its file, symbol, parent class, and original line range. Search text also expands identifiers such as `getUserById` into individual words, helping natural-language questions match code names.
 
-On an incremental build, the manifest identifies unchanged, changed, and removed files. Unchanged embeddings can be copied into the new staging run, while changed content is processed again.
+### Dependency evidence: connect related code
 
-### 3. Extract structure and embeddings
+[Dependency analysis](backend/ingestion/dependency.py) walks each supported file's syntax tree to collect imports, inheritance, calls, and reverse caller relationships. It resolves repository-local paths, common aliases, and package entry files such as `index.ts` and `__init__.py`, then attaches compact relationship metadata to chunks.
 
-Tree-sitter splits supported languages into meaningful code units and preserves paths, symbols, and line ranges. Dependency analysis records imports, inheritance, and call relationships, including supported aliases and barrel exports. Other text formats use fallback chunks.
+Resolution is deliberately conservative: a call such as `client.save()` is left unresolved when the receiver's type is unknown. These relationships help retrieval find relevant callers and class context, but are static evidence rather than a complete runtime call graph.
 
-The pipeline builds file and repository outlines, optionally enriches summaries with the LLM, and embeds content with the selected provider. Chunk metadata and 1,024-dimensional vectors are persisted in Supabase Postgres with pgvector.
+### Embeddings: separate search meaning from exact names
 
-### 4. Publish a complete index
+[The embedding adapter](backend/ingestion/embedder.py) distinguishes source passages from search queries and supports Voyage, NVIDIA, and Hugging Face. Every provider produces **1,024-dimensional vectors** for the same database schema; Hugging Face vectors are shortened and normalized locally. Responses are checked for expected counts and vectors are checked for dimensions before storage.
 
-Full and incremental builds write to an isolated staging run in bounded batches. Publication checks the previous active index and the worker's claim before atomically activating the replacement. A failed or superseded build cannot replace or delete the live index.
+Transient network failures, rate limits, and selected server errors retry with bounded backoff and `Retry-After` support; permanent client errors fail immediately. Searches reject indexes built with a different model or dimension, preventing incompatible vectors from being compared. [Provider choices and defaults](#embedding-providers) are documented below.
 
-A new repository appears in the workspace after a nonempty index publishes. An existing repository remains available through its previous compatible index while a replacement is built.
+### Ingestion performance: reuse expensive work
 
-### 5. Retrieve evidence
+[The indexing pipeline](backend/ingestion/vector_store.py) reduces repeated API work and database round trips:
 
-The query router can rewrite follow-ups into standalone questions and extract file or symbol hints. Greetings and meta questions can skip retrieval; code questions share the hybrid retrieval path.
+- **Reuse embeddings:** SHA-256 manifests identify changed and removed files. Unchanged rows are copied into the replacement index inside the database.
+- **Refresh derived relationships:** dependency fingerprints detect files whose caller/import metadata changed even when their own source did not. A pipeline fingerprint also invalidates reuse when parsing rules or embedding settings change.
+- **Bound vector buffers:** embedding requests default to **32 chunks**, and results are buffered into **100-row database writes**. Raw file contents are released after dependency analysis; chunks still remain in memory.
+- **Limit provider contention:** shared request budgets reserve headroom for interactive queries while indexing runs. Structural file/repository outlines require no LLM calls by default; natural-language enrichment is optional.
 
-Semantic and BM25 candidates are fused with reciprocal rank fusion. The NVIDIA reranker scores candidates, and context assembly removes duplicate spans and applies relevance and token limits. Supporting headers and dependency candidates are also reranked against the question before inclusion.
+Incremental runs still load and chunk the source before checking for reusable embeddings. Total indexing time depends on repository size, hosted API latency, and provider quotas.
 
-### 6. Stream and save the answer
+### Publication: keep a working index available
 
-The answer model receives repository context, selected source chunks, and bounded conversation memory. Its prompt requests grounded explanations, exact citations, and statements about missing evidence. Responses stream to the browser, and messages and cited chunk IDs are persisted for later turns.
+Full and incremental builds write isolated staging runs. Atomic publication verifies both the previous active index and the worker's current lease before activating a replacement. A stale worker cannot publish, and a failed rebuild preserves the previous working index. New repositories appear only after a nonempty index publishes.
+
+### Retrieval: select evidence before generation
+
+[The retriever](backend/retrieval/retriever.py) follows one hybrid path for code questions:
+
+1. Rewrite follow-ups using conversation history and carry forward previously cited chunks.
+2. Search the active index with both semantic similarity and SQL-based BM25. Combine their rankings using reciprocal rank fusion so exact identifiers and related concepts both contribute.
+3. Rerank the default **40-candidate pool**, plus any carried-over chunks, with NVIDIA's cross-encoder and reject weak matches.
+4. Fetch class headers, module setup, and one-hop callers associated with selected hits. Rerank this supporting evidence against the same question.
+5. Merge overlapping spans from the same symbol, remove redundant context, and fit the selection into an approximate **6,000-token budget**.
+
+Greetings and simple formatting requests can skip retrieval. Counts and stage timings expose how candidates become final context, making retrieval behavior easier to inspect.
+
+### Answer generation: grounded, conversational output
+
+[The chat engine](backend/retrieval/chat_engine.py) gives NVIDIA's answer model the selected evidence, up to **six recent messages**, and a rolling summary of older turns. Repository outlines supplement first-turn, overview, or sparse-context questions. Only messages leaving the recent window are folded into the summary, avoiding repeated summarization of the same turns.
+
+The prompt treats repository text as untrusted reference material, requests exact file/line citations from retrieved context, and asks the model to identify missing evidence. Tokens stream through Server-Sent Events; completed turns and retrieved chunk IDs are saved for later conversations. These instructions support inspectable answers, but citation correctness still needs human review.
 
 ## Technology stack
 
-| Layer | Technologies | Purpose |
-| --- | --- | --- |
-| Frontend | React 19, Vite 6, Tailwind CSS, Radix UI, Motion, Lucide | Landing page, repository workspace, chat, and sources. |
-| Markdown | react-markdown, remark-gfm | Explanations, code blocks, and GitHub-flavored Markdown. |
-| API | Python 3.11+, FastAPI, Uvicorn, Pydantic Settings | Routes, configuration, streaming, and worker lifecycle. |
-| Ingestion | GitPython, Tree-sitter | Shallow clones, syntax-aware chunks, dependency analysis. |
-| Database | Supabase Postgres, pgvector, SQL RPCs | Vectors, BM25 search, metadata, conversations, durable jobs. |
-| Authentication | Supabase Auth, Google OAuth | Browser sessions and server-verified identity. |
-| Embeddings | Voyage AI, NVIDIA, or Hugging Face | Source and query embeddings. |
-| Reranking and answers | NVIDIA-hosted models | Cross-encoder scoring and conversational generation. |
+| Layer                 | Technologies                                             | Purpose                                                      |
+| --------------------- | -------------------------------------------------------- | ------------------------------------------------------------ |
+| Frontend              | React 19, Vite 6, Tailwind CSS, Radix UI, Motion, Lucide | Landing page, repository workspace, chat, and sources.       |
+| Markdown              | react-markdown, remark-gfm                               | Explanations, code blocks, and GitHub-flavored Markdown.     |
+| API                   | Python 3.11+, FastAPI, Uvicorn, Pydantic Settings        | Routes, configuration, streaming, and worker lifecycle.      |
+| Ingestion             | GitPython, Tree-sitter                                   | Shallow clones, syntax-aware chunks, dependency analysis.    |
+| Database              | Supabase Postgres, pgvector, SQL RPCs                    | Vectors, BM25 search, metadata, conversations, durable jobs. |
+| Authentication        | Supabase Auth, Google OAuth                              | Browser sessions and server-verified identity.               |
+| Embeddings            | Voyage AI, NVIDIA, or Hugging Face                       | Source and query embeddings.                                 |
+| Reranking and answers | NVIDIA-hosted models                                     | Cross-encoder scoring and conversational generation.         |
 
 ## Getting started
 
@@ -217,12 +238,12 @@ npm run dev
 
 Open **[http://localhost:5173](http://localhost:5173)**. Vite proxies `/api` to the backend on port 8000.
 
-| Local URL | Purpose |
-| --- | --- |
-| `http://localhost:5173` | Frontend development server. |
-| `http://127.0.0.1:8000/api/health` | Configuration and database readiness. |
-| `http://127.0.0.1:8000/docs` | Interactive FastAPI reference. |
-| `http://127.0.0.1:8000/openapi.json` | OpenAPI schema. |
+| Local URL                            | Purpose                               |
+| ------------------------------------ | ------------------------------------- |
+| `http://localhost:5173`              | Frontend development server.          |
+| `http://127.0.0.1:8000/api/health`   | Configuration and database readiness. |
+| `http://127.0.0.1:8000/docs`         | Interactive FastAPI reference.        |
+| `http://127.0.0.1:8000/openapi.json` | OpenAPI schema.                       |
 
 ## Using the workspace
 
@@ -257,22 +278,22 @@ The source of truth is [backend/config.py](backend/config.py). The root [.env.ex
 
 ### Credentials
 
-| Variable | When required | Purpose |
-| --- | --- | --- |
-| `SUPABASE_URL` | Always | Supabase project endpoint. |
-| `SUPABASE_KEY` | Always | Backend secret/service-role access to storage and RPCs. |
-| `SUPABASE_ANON_KEY` | Browser sign-in | Public publishable/anon key. |
-| `NVIDIA_API_KEY` | Chat/reranking | NVIDIA models; also NVIDIA embeddings if selected. |
-| `VOYAGE_API_KEY` | Voyage embeddings | Voyage API access. |
-| `HF_TOKEN` | Hugging Face embeddings | Inference access. |
+| Variable            | When required           | Purpose                                                 |
+| ------------------- | ----------------------- | ------------------------------------------------------- |
+| `SUPABASE_URL`      | Always                  | Supabase project endpoint.                              |
+| `SUPABASE_KEY`      | Always                  | Backend secret/service-role access to storage and RPCs. |
+| `SUPABASE_ANON_KEY` | Browser sign-in         | Public publishable/anon key.                            |
+| `NVIDIA_API_KEY`    | Chat/reranking          | NVIDIA models; also NVIDIA embeddings if selected.      |
+| `VOYAGE_API_KEY`    | Voyage embeddings       | Voyage API access.                                      |
+| `HF_TOKEN`          | Hugging Face embeddings | Inference access.                                       |
 
 ### Embedding providers
 
-| Provider | `EMBEDDING_PROVIDER` | Default model | Default app request limit |
-| --- | --- | --- | --- |
-| Voyage AI | `voyage` | `voyage-code-4` | `VOYAGE_REQUESTS_PER_MINUTE=3` |
-| NVIDIA | `nvidia` | `nvidia/nemotron-3.5-embed-8b` | Shares `NVIDIA_REQUESTS_PER_MINUTE=35` with chat/reranking. |
-| Hugging Face | `huggingface` | `nvidia/Nemotron-3-Embed-1B-BF16` | `HUGGINGFACE_REQUESTS_PER_MINUTE=10` |
+| Provider     | `EMBEDDING_PROVIDER` | Default model                     | Default app request limit                                   |
+| ------------ | -------------------- | --------------------------------- | ----------------------------------------------------------- |
+| Voyage AI    | `voyage`             | `voyage-code-4`                   | `VOYAGE_REQUESTS_PER_MINUTE=3`                              |
+| NVIDIA       | `nvidia`             | `nvidia/nemotron-3.5-embed-8b`    | Shares `NVIDIA_REQUESTS_PER_MINUTE=35` with chat/reranking. |
+| Hugging Face | `huggingface`        | `nvidia/Nemotron-3-Embed-1B-BF16` | `HUGGINGFACE_REQUESTS_PER_MINUTE=10`                        |
 
 All adapters target the schema's **1,024-dimensional vectors**. Voyage and NVIDIA request that dimension. Hugging Face applies query/passage prefixes, shortens native 2,048-dimensional vectors to 1,024, and L2-normalizes them. It calls feature extraction, not sentence-similarity scoring.
 
@@ -299,20 +320,20 @@ Provider failures are surfaced directly; switching providers is explicit. Set re
 
 ### Generation and retrieval
 
-| Variable | Default | Effect |
-| --- | --- | --- |
-| `NVIDIA_CHAT_MODEL` | `nvidia/nemotron-3-ultra-550b-a55b` | Answer model. |
-| `NVIDIA_FAST_MODEL` | `nvidia/nemotron-3-ultra-550b-a55b` | Separately configurable rewrites and summaries. |
-| `NVIDIA_RERANK_MODEL` | `nvidia/llama-nemotron-rerank-vl-1b-v2` | Cross-encoder reranker. |
-| `NVIDIA_INTERACTIVE_RESERVED_RPM` | `10` | Interactive request-budget headroom during background work. |
-| `EMBED_BATCH_SIZE` | `32` | Embedding batch size. |
-| `SUPABASE_BATCH_SIZE` | `100` | Buffered database write batch size. |
-| `RETRIEVAL_CANDIDATE_POOL` | `40` | Hybrid candidates before reranking. |
-| `RETRIEVAL_MIN_RELEVANCE` | `0.5` | Reranker relevance cutoff. |
-| `RETRIEVAL_CONTEXT_TOKEN_BUDGET` | `6000` | Approximate context token budget. |
-| `INDEX_JOB_LEASE_SECONDS` | `900` | Lease duration for a non-heartbeating worker. |
-| `INDEX_JOB_HEARTBEAT_SECONDS` | `60` | Active job heartbeat interval. |
-| `INDEX_JOB_POLL_SECONDS` | `2` | Idle worker polling interval. |
+| Variable                          | Default                                 | Effect                                                      |
+| --------------------------------- | --------------------------------------- | ----------------------------------------------------------- |
+| `NVIDIA_CHAT_MODEL`               | `nvidia/nemotron-3-ultra-550b-a55b`     | Answer model.                                               |
+| `NVIDIA_FAST_MODEL`               | `nvidia/nemotron-3-ultra-550b-a55b`     | Separately configurable rewrites and summaries.             |
+| `NVIDIA_RERANK_MODEL`             | `nvidia/llama-nemotron-rerank-vl-1b-v2` | Cross-encoder reranker.                                     |
+| `NVIDIA_INTERACTIVE_RESERVED_RPM` | `10`                                    | Interactive request-budget headroom during background work. |
+| `EMBED_BATCH_SIZE`                | `32`                                    | Embedding batch size.                                       |
+| `SUPABASE_BATCH_SIZE`             | `100`                                   | Buffered database write batch size.                         |
+| `RETRIEVAL_CANDIDATE_POOL`        | `40`                                    | Hybrid candidates before reranking.                         |
+| `RETRIEVAL_MIN_RELEVANCE`         | `0.5`                                   | Reranker relevance cutoff.                                  |
+| `RETRIEVAL_CONTEXT_TOKEN_BUDGET`  | `6000`                                  | Approximate context token budget.                           |
+| `INDEX_JOB_LEASE_SECONDS`         | `900`                                   | Lease duration for a non-heartbeating worker.               |
+| `INDEX_JOB_HEARTBEAT_SECONDS`     | `60`                                    | Active job heartbeat interval.                              |
+| `INDEX_JOB_POLL_SECONDS`          | `2`                                     | Idle worker polling interval.                               |
 
 `RETRIEVAL_TOP_K`, `RETRIEVAL_MAX_CONTEXT_CHUNKS`, `RETRIEVAL_MAX_SUPPORTING_CHUNKS`, and `RETRIEVAL_MAX_CHUNKS_PER_FILE` are optional operational ceilings, unset by default. Relevance and the context budget determine the result count. The default relevance cutoff is a starting decision boundary, not calibrated answer confidence; tune it against representative relevant/irrelevant examples.
 
@@ -320,25 +341,25 @@ Provider failures are surfaced directly; switching providers is explicit. Set re
 
 Routes live in [backend/main.py](backend/main.py). Repository, conversation, message, ingestion, job, and chat operations require a verified Supabase Bearer token. Auth configuration, the Google authorization URL, and health information are public.
 
-| Method | Route | Purpose |
-| --- | --- | --- |
-| `GET` | `/api/health` | Configuration and database readiness. |
-| `GET` | `/api/auth/config` | Public browser auth configuration. |
-| `GET` | `/api/auth/google/url` | Google authorization URL. |
-| `GET` | `/api/auth/me` | Verify the session and return the user profile. |
-| `POST` | `/api/auth/logout` | Evict the token from the backend verification cache. |
-| `GET` | `/api/repos` | List the user's published repositories. |
-| `DELETE` | `/api/repos/{repo_id}` | Delete an owned repository. |
-| `POST` | `/api/ingest` | Queue ingestion. |
-| `POST` | `/api/repos/{repo_id}/reindex` | Incremental rebuild; `?wait=true` waits for completion. |
-| `POST` | `/api/repos/{repo_id}/sync` | Asynchronous incremental sync. |
-| `GET` | `/api/jobs/{job_id}` | Poll an owned indexing job. |
-| `GET` | `/api/repos/{repo_id}/jobs` | Recent jobs for an owned repository. |
-| `GET` | `/api/repos/{repo_id}/conversations` | Saved conversations. |
-| `POST` | `/api/repos/{repo_id}/conversations` | Create a conversation with an optional title. |
-| `GET` | `/api/conversations/{conversation_id}/messages` | Messages with `limit` and optional `before_id` pagination. |
-| `POST` | `/api/chat` | Answer with retrieval metadata. |
-| `POST` | `/api/chat/stream` | SSE metadata, answer tokens, completion, and errors. |
+| Method   | Route                                           | Purpose                                                    |
+| -------- | ----------------------------------------------- | ---------------------------------------------------------- |
+| `GET`    | `/api/health`                                   | Configuration and database readiness.                      |
+| `GET`    | `/api/auth/config`                              | Public browser auth configuration.                         |
+| `GET`    | `/api/auth/google/url`                          | Google authorization URL.                                  |
+| `GET`    | `/api/auth/me`                                  | Verify the session and return the user profile.            |
+| `POST`   | `/api/auth/logout`                              | Evict the token from the backend verification cache.       |
+| `GET`    | `/api/repos`                                    | List the user's published repositories.                    |
+| `DELETE` | `/api/repos/{repo_id}`                          | Delete an owned repository.                                |
+| `POST`   | `/api/ingest`                                   | Queue ingestion.                                           |
+| `POST`   | `/api/repos/{repo_id}/reindex`                  | Incremental rebuild; `?wait=true` waits for completion.    |
+| `POST`   | `/api/repos/{repo_id}/sync`                     | Asynchronous incremental sync.                             |
+| `GET`    | `/api/jobs/{job_id}`                            | Poll an owned indexing job.                                |
+| `GET`    | `/api/repos/{repo_id}/jobs`                     | Recent jobs for an owned repository.                       |
+| `GET`    | `/api/repos/{repo_id}/conversations`            | Saved conversations.                                       |
+| `POST`   | `/api/repos/{repo_id}/conversations`            | Create a conversation with an optional title.              |
+| `GET`    | `/api/conversations/{conversation_id}/messages` | Messages with `limit` and optional `before_id` pagination. |
+| `POST`   | `/api/chat`                                     | Answer with retrieval metadata.                            |
+| `POST`   | `/api/chat/stream`                              | SSE metadata, answer tokens, completion, and errors.       |
 
 ### Example requests
 
@@ -432,20 +453,26 @@ The root `pyproject.toml`, `src/`, `app/`, and root `tests/` are legacy prototyp
 
 ## Limits and data handling
 
-| Area | Current default or behavior |
-| --- | --- |
-| Repository source | HTTPS GitHub URLs; intended for public repositories. No private-repository credential flow is provided. |
-| History | Shallow checkout of the selected branch. |
-| Loaded files | `MAX_TOTAL_FILES=2000`. |
-| Individual file | `MAX_FILE_SIZE_BYTES=500000` — 500 KB. |
-| Total source budget | `MAX_TOTAL_BYTES=50000000` — 50 MB. |
-| AST-aware languages | Python, JavaScript, TypeScript, JSX, TSX. |
-| Other readable text | Line-based fallback chunks. |
-| Exclusions | Environment files, `.pem`/`.key` files, symlinks, ignored directories, configured binary/media extensions, and `.lock` files. |
-| Local source | Only the application's `backend/` directory. |
-| Answer context | Approximately 6,000 tokens by default. |
+| Area                | Current default or behavior                                                                                                   |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| Repository source   | HTTPS GitHub URLs; intended for public repositories. No private-repository credential flow is provided.                       |
+| History             | Shallow checkout of the selected branch.                                                                                      |
+| Loaded files        | `MAX_TOTAL_FILES=2000`.                                                                                                       |
+| Individual file     | `MAX_FILE_SIZE_BYTES=500000` — 500 KB.                                                                                        |
+| Total source budget | `MAX_TOTAL_BYTES=50000000` — 50 MB.                                                                                           |
+| AST-aware languages | Python, JavaScript, TypeScript, JSX, TSX.                                                                                     |
+| Other readable text | Line-based fallback chunks.                                                                                                   |
+| Exclusions          | Environment files, `.pem`/`.key` files, symlinks, ignored directories, configured binary/media extensions, and `.lock` files. |
+| Local source        | Only the application's `backend/` directory.                                                                                  |
+| Answer context      | Approximately 6,000 tokens by default.                                                                                        |
 
-Directory exclusions include `.git`, `.github`, virtual environments, `node_modules`, caches, build outputs, and common editor directories. Selection is deterministic, but limits can leave only a subset of a checkout indexed. Static dependency analysis cannot resolve every dynamic call or unsupported language relationship.
+### Coverage and tradeoffs
+
+Directory exclusions include `.git`, `.github`, virtual environments, `node_modules`, caches, build outputs, and common editor directories. Empty, oversized, and unreadable files are skipped. File selection stops at the file count or total byte budget, so a successful index can represent only part of a checkout. Other readable text, including configuration and documentation, uses fallback chunks; unsupported languages do not receive AST-derived dependency evidence.
+
+Ingestion statistics report loaded files, chunks, changed/deleted files, dependency-driven refreshes, and reused/new embeddings. They do not provide an exhaustive omitted-file report. Retrieval also selects a bounded evidence set rather than reading every indexed file for each answer. Static relationships and generated summaries cannot establish behavior absent from that evidence.
+
+### Data handling
 
 Selected source goes to the configured hosted embedding provider. Retrieved source and applicable summaries go to NVIDIA for reranking and answers; optional LLM summaries also use the hosted model. Supabase stores indexed source, vectors, metadata, jobs, and conversations. Exclusions reduce ingestion of common secret files but do not detect every secret embedded in ordinary source. Index material you are authorized to process through these services.
 
@@ -511,20 +538,20 @@ Configure HTTPS/public routing through your host or reverse proxy, supply backen
 
 ## Troubleshooting
 
-| Symptom | What to check |
-| --- | --- |
-| Google sign-in unavailable | Check `SUPABASE_URL`, the separate `SUPABASE_ANON_KEY`, and Google provider settings. Restart after editing `.env`. |
-| OAuth redirect failure | Check Google's Supabase callback and the exact app `/workspace` URL, including port and `localhost` versus `127.0.0.1`. |
-| Missing tables/RPCs | Apply the fresh-install schema or all ordered migrations. Use the backend secret/service-role key. |
-| Workspace requests return `401` | Sign in again. A supplied user ID alone does not authorize access. |
-| Older repository missing | Check `owner_id`; re-ingest while signed in or arrange explicit administrator assignment. |
-| New repository absent | Poll its job. It appears after nonempty publication; failed ingestion retains the error and removes the empty repository. |
-| Incompatible index after model change | Restart and reindex. Equal vector dimensions do not make models interchangeable. |
-| Slow or quota-limited indexing | Check provider RPM/TPM, credits, model access, and the relevant app request limit. |
-| Hugging Face lists model but inference fails | Check inference permissions, balance, and availability through the configured endpoint. |
-| Clone failure | Verify the public HTTPS GitHub URL, branch, Git installation, and network access. |
-| Missing source or relationships | Check exclusions, source limits, parsers, and whether reindexing is needed. |
-| Built frontend unavailable | Build in `frontend/`, then restart the backend to detect assets. |
+| Symptom                                      | What to check                                                                                                             |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| Google sign-in unavailable                   | Check `SUPABASE_URL`, the separate `SUPABASE_ANON_KEY`, and Google provider settings. Restart after editing `.env`.       |
+| OAuth redirect failure                       | Check Google's Supabase callback and the exact app `/workspace` URL, including port and `localhost` versus `127.0.0.1`.   |
+| Missing tables/RPCs                          | Apply the fresh-install schema or all ordered migrations. Use the backend secret/service-role key.                        |
+| Workspace requests return `401`              | Sign in again. A supplied user ID alone does not authorize access.                                                        |
+| Older repository missing                     | Check `owner_id`; re-ingest while signed in or arrange explicit administrator assignment.                                 |
+| New repository absent                        | Poll its job. It appears after nonempty publication; failed ingestion retains the error and removes the empty repository. |
+| Incompatible index after model change        | Restart and reindex. Equal vector dimensions do not make models interchangeable.                                          |
+| Slow or quota-limited indexing               | Check provider RPM/TPM, credits, model access, and the relevant app request limit.                                        |
+| Hugging Face lists model but inference fails | Check inference permissions, balance, and availability through the configured endpoint.                                   |
+| Clone failure                                | Verify the public HTTPS GitHub URL, branch, Git installation, and network access.                                         |
+| Missing source or relationships              | Check exclusions, source limits, parsers, and whether reindexing is needed.                                               |
+| Built frontend unavailable                   | Build in `frontend/`, then restart the backend to detect assets.                                                          |
 
 ## Contributing
 
@@ -538,11 +565,3 @@ Contributions can improve source understanding, retrieval relevance, indexing re
 6. Open a pull request describing the problem, resulting behavior, validation, and configuration/migration steps.
 
 Useful areas include additional language parsers, dependency-resolution edge cases, retrieval evaluation, provider diagnostics, and clearer indexing failure states. Schema changes should account for fresh installs and ordered upgrades.
-
-## Acknowledgments and license
-
-This README's emphasis on onboarding, source-grounded explanations, and operational detail was inspired by the reference [CodeGlyph README](https://github.com/ayushman46/CodeGlyph/blob/main/README.md). The features, limits, architecture, and setup above describe this repository's implementation.
-
-The cover was generated with the built-in image generation tool. The architecture diagram is a repository-local SVG; [visual notes](docs/assets/README.md) record the cover prompt and asset purpose.
-
-No license file is currently included in this repository. Consult the maintainer about licensing before redistributing or reusing the project under assumed terms.
