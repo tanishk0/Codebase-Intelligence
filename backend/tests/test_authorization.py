@@ -132,6 +132,31 @@ class TestWorkspaceAuthorization(unittest.TestCase):
         self.assertEqual(self.client.get("/static/package.json").status_code, 404)
         self.assertEqual(self.client.get("/static/src/App.jsx").status_code, 404)
 
+    @patch("main._verify_supabase_token", return_value={"id": "user-1"})
+    @patch("main.SupabaseVectorStore")
+    def test_saved_messages_include_only_owned_available_source_chunks(self, stores, _verify):
+        store = stores.return_value
+        store.get_conversation.return_value = {"id": "conv-1", "repo_id": "repo-1"}
+        store.get_repository.return_value = {"id": "repo-1", "owner_id": "user-1"}
+        store.get_conversation_messages.return_value = ([
+            {"id": 1, "role": "user", "content": "Explain"},
+            {"id": 2, "role": "assistant", "content": "[main.py:L10-L11]", "cited_chunk_ids": [7, 8]},
+            {"id": 3, "role": "assistant", "content": "Again", "cited_chunk_ids": [7]},
+        ], False)
+        store.fetch_chunks_by_ids.return_value = [
+            {"id": 7, "file_path": "main.py", "start_line": 10, "end_line": 11,
+             "content": "def main():\n    return True", "node_type": "function"},
+        ]
+        response = self.client.get("/api/conversations/conv-1/messages", headers={"Authorization": "Bearer valid"})
+        self.assertEqual(response.status_code, 200, response.text)
+        messages = response.json()["messages"]
+        self.assertNotIn("chunks", messages[0])
+        self.assertEqual([c["id"] for c in messages[1]["chunks"]], [7, 8])
+        self.assertTrue(messages[1]["chunks"][1]["unavailable"])
+        self.assertIn("def main()", messages[1]["chunks"][0]["content"])
+        self.assertEqual(messages[2]["chunks"][0], messages[1]["chunks"][0])
+        store.fetch_chunks_by_ids.assert_called_once_with("repo-1", [7, 8])
+
     def test_service_key_is_never_used_as_public_auth_configuration(self):
         for key in ("sb_secret_test", "eyJhbGciOi.service_role.signature"):
             with patch.object(main.settings, "SUPABASE_URL", "https://example.supabase.co"), patch.object(main.settings, "SUPABASE_ANON_KEY", ""), patch.object(main.settings, "SUPABASE_KEY", key):
