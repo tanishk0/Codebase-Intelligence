@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1032" viewBox="0 0 1440 1032" role="img" aria-labelledby="title desc">
+<title id="title">Arcline: from repository source to cited answers</title>
+<desc id="desc">A React workspace authenticates through Supabase Auth and calls FastAPI. Durable jobs clone, filter, parse, and embed source before atomically publishing to Supabase. Questions retrieve semantic and BM25 candidates from the active index, rerank and expand context, then stream NVIDIA-generated answers with citations.</desc>
+<defs>
+  <linearGradient id="bg" x2="1" y2="1"><stop stop-color="#10151d"/><stop offset="1" stop-color="#090b10"/></linearGradient>
+  <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0 1 8 5 0 9" fill="none" stroke="#80b4ff" stroke-width="1.4"/></marker>
+  <style>
+    text{font-family:Segoe UI,Arial,sans-serif;fill:#edf2fa}
+    .title{font-size:34px;font-weight:600}.sub{font-size:17px;fill:#a2aec0}
+    .label{font-size:15px;fill:#80b4ff;letter-spacing:2px;font-weight:600}
+    .heading{font-size:20px;font-weight:600}.body{font-size:16px;fill:#aeb9ca}
+    .node{fill:#151c27;stroke:#344458;stroke-width:1.4}
+    .edge{fill:none;stroke:#80b4ff;stroke-width:2;marker-end:url(#arrow)}
+  </style>
+</defs>
+<rect width="1440" height="1032" rx="24" fill="url(#bg)"/>
+<text x="60" y="68" class="title">From repository source to cited answers</text>
+<text x="60" y="100" class="sub">Arcline architecture · source indexing and conversational retrieval</text>
+
+<text x="60" y="150" class="label">01 / WORKSPACE AND IDENTITY</text>
+<rect x="60" y="174" width="360" height="106" rx="14" class="node"/>
+<text x="84" y="208" class="heading">React workspace</text>
+<text x="84" y="237" class="body">Submit repositories · ask questions</text>
+<text x="84" y="260" class="body">Inspect sources · revisit conversations</text>
+<rect x="540" y="174" width="360" height="106" rx="14" class="node"/>
+<text x="564" y="208" class="heading">FastAPI backend</text>
+<text x="564" y="237" class="body">Verify Bearer tokens and ownership</text>
+<text x="564" y="260" class="body">Queue indexing · coordinate chat</text>
+<rect x="1020" y="174" width="360" height="106" rx="14" class="node"/>
+<text x="1044" y="208" class="heading">Supabase Auth</text>
+<text x="1044" y="237" class="body">Google OAuth · browser sessions</text>
+<text x="1044" y="260" class="body">Identity verification for the API</text>
+<path d="M420 227 H530" class="edge"/>
+<path d="M900 227 H1010" class="edge"/>
+<text x="442" y="211" class="body">/api</text>
+
+<text x="60" y="334" class="label">02 / DURABLE INDEXING</text>
+<rect x="60" y="358" width="294" height="114" rx="14" class="node"/>
+<text x="82" y="393" class="heading">Clone and filter</text>
+<text x="82" y="422" class="body">GitHub branch or local backend</text>
+<text x="82" y="446" class="body">Safe text loading · SHA-256</text>
+<rect x="402" y="358" width="294" height="114" rx="14" class="node"/>
+<text x="424" y="393" class="heading">Parse and describe</text>
+<text x="424" y="422" class="body">AST chunks · dependency graph</text>
+<text x="424" y="446" class="body">File and repository outlines</text>
+<rect x="744" y="358" width="294" height="114" rx="14" class="node"/>
+<text x="766" y="393" class="heading">Embed source</text>
+<text x="766" y="422" class="body">Voyage / NVIDIA / Hugging Face</text>
+<text x="766" y="446" class="body">1,024-dimensional vectors</text>
+<rect x="1086" y="358" width="294" height="114" rx="14" class="node"/>
+<text x="1108" y="393" class="heading">Stage and publish</text>
+<text x="1108" y="422" class="body">Bounded database batches</text>
+<text x="1108" y="446" class="body">Fenced, atomic activation</text>
+<path d="M354 415 H392" class="edge"/>
+<path d="M696 415 H734" class="edge"/>
+<path d="M1038 415 H1076" class="edge"/>
+
+<rect x="60" y="510" width="1320" height="98" rx="14" fill="#14253a" stroke="#41618a" stroke-width="1.4"/>
+<text x="84" y="547" class="heading">Supabase Postgres + pgvector</text>
+<text x="84" y="578" class="body">Active source index · symbols and dependencies · file manifests · durable jobs · conversations and messages</text>
+<path d="M1233 472 V500" class="edge"/>
+
+<text x="60" y="660" class="label">03 / QUESTION TO ANSWER</text>
+<rect x="60" y="688" width="294" height="128" rx="14" class="node"/>
+<text x="82" y="723" class="heading">Route the question</text>
+<text x="82" y="752" class="body">Rewrite follow-ups</text>
+<text x="82" y="776" class="body">Use history and file/symbol hints</text>
+<text x="82" y="800" class="body">Meta questions can skip search</text>
+<rect x="402" y="688" width="294" height="128" rx="14" class="node"/>
+<text x="424" y="723" class="heading">Hybrid retrieval</text>
+<text x="424" y="752" class="body">Semantic search + BM25</text>
+<text x="424" y="776" class="body">Reciprocal rank fusion</text>
+<text x="424" y="800" class="body">Prior cited chunk carry-over</text>
+<rect x="744" y="688" width="294" height="128" rx="14" class="node"/>
+<text x="766" y="723" class="heading">Rerank and assemble</text>
+<text x="766" y="752" class="body">NVIDIA cross-encoder</text>
+<text x="766" y="776" class="body">Relevant headers and callers</text>
+<text x="766" y="800" class="body">Deduplication · context budget</text>
+<rect x="1086" y="688" width="294" height="128" rx="14" class="node"/>
+<text x="1108" y="723" class="heading">Generate and stream</text>
+<text x="1108" y="752" class="body">NVIDIA answer model</text>
+<text x="1108" y="776" class="body">File and line citations · SSE</text>
+<text x="1108" y="800" class="body">Persist conversation memory</text>
+<path d="M354 752 H392" class="edge"/>
+<path d="M696 752 H734" class="edge"/>
+<path d="M1038 752 H1076" class="edge"/>
+<path d="M549 608 V678" class="edge"/>
+<text x="568" y="644" class="body">Search the published index</text>
+
+<rect x="60" y="860" width="1320" height="112" rx="14" fill="#10151d" stroke="#2c394b"/>
+<text x="84" y="895" class="heading">Built around inspectable evidence</text>
+<text x="84" y="924" class="body">Ownership checks protect each workspace. Staged rebuilds preserve the previous working index.</text>
+<text x="84" y="948" class="body">Citations connect explanations to indexed source; missing evidence still requires further investigation.</text>
+</svg>
