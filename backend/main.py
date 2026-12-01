@@ -479,6 +479,22 @@ def get_conversation_messages(
         messages, has_more = store.get_conversation_messages(
             conversation_id, limit=limit, before_id=before_id
         )
+        # One repository-scoped fetch per page, after ownership authorization.
+        # Old IDs removed by a reindex remain unavailable rather than showing new code.
+        chunk_ids = list(dict.fromkeys(
+            chunk_id for message in messages if message.get("role") == "assistant"
+            for chunk_id in (message.get("cited_chunk_ids") or [])
+        ))
+        chunks = store.fetch_chunks_by_ids(str(conversation["repo_id"]), chunk_ids) if chunk_ids else []
+        by_id = {chunk["id"]: chunk for chunk in chunks}
+        messages = [
+            {**message, "chunks": [
+                _format_retrieved_chunks([by_id[chunk_id]])[0]
+                if chunk_id in by_id else {"id": chunk_id, "unavailable": True}
+                for chunk_id in (message.get("cited_chunk_ids") or [])
+            ]} if message.get("role") == "assistant" else message
+            for message in messages
+        ]
         return {
             "conversation": conversation,
             "messages": messages,
