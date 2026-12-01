@@ -5,14 +5,14 @@ import remarkGfm from "remark-gfm";
 import {
   Copy,
   Check,
-  FileText,
   ChevronDown,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
-
-const FILE_REF_REGEX = /^\[?[a-zA-Z0-9_./-]+:L\d+(?:-L?\d+)?\]?$/;
-const GLOBAL_FILE_REF_REGEX = /`?\[?([a-zA-Z0-9_./-]+\.[a-zA-Z0-9]+):L(\d+(?:-L?\d+)?)\]?`?/g;
+import Citation from "./Citation";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { findCitations, remarkCitations, sourceHref } from "@/lib/citations";
+import { highlightCode } from "@/lib/highlight";
 
 function DiamondSparkleIcon({ className = "w-4 h-4 text-[#e5e5e5]" }) {
   return (
@@ -27,7 +27,7 @@ function DiamondSparkleIcon({ className = "w-4 h-4 text-[#e5e5e5]" }) {
   );
 }
 
-function CodeBlock({ inline, className, children, ...props }) {
+function CodeBlock({ inline, className, children, node, ...props }) {
   const [copied, setCopied] = useState(false);
   const rawText = String(children || "").replace(/\n$/, "");
   const match = /language-(\w+)/.exec(className || "");
@@ -45,18 +45,6 @@ function CodeBlock({ inline, className, children, ...props }) {
   };
 
   if (!isBlock) {
-    const cleanRef = rawText.replace(/^\[|\]$/g, "");
-    if (FILE_REF_REGEX.test(rawText.trim())) {
-      return (
-        <span
-          className="mx-0.5 inline-flex items-center gap-1 rounded-[5px] border border-[#343434] bg-[#1c1c1c] px-1.5 py-0.5 font-mono text-[11.5px] font-medium text-[#d4d4d4] align-baseline"
-          title={`Source reference: ${cleanRef}`}
-        >
-          <FileText className="h-3 w-3 shrink-0 text-[#d4d4d4]" />
-          <span>{cleanRef}</span>
-        </span>
-      );
-    }
     return (
       <code
         className="mx-0.5 inline-block rounded-[4px] border border-[#313131] bg-[#222222] px-1.5 py-0.5 font-mono text-[12px] font-medium text-[#e5e5e5]"
@@ -94,15 +82,13 @@ function CodeBlock({ inline, className, children, ...props }) {
         </Button>
       </div>
       <pre className="landing-dark-code-scroll overflow-x-auto p-3.5 font-mono text-[12.5px] leading-relaxed text-[#e5e5e5]">
-        <code className={className} {...props}>
-          {rawText}
-        </code>
+        <code className={`hljs ${className || ""}`} {...props} dangerouslySetInnerHTML={{ __html: highlightCode(rawText, language) }} />
       </pre>
     </div>
   );
 }
 
-export default function MessageItem({ message }) {
+export default function MessageItem({ message, repo }) {
   const [copiedMessage, setCopiedMessage] = useState(false);
   const [sourcesOpen, setSourcesOpen] = useState(false);
   const sourcesId = useId();
@@ -110,26 +96,13 @@ export default function MessageItem({ message }) {
   const isStreaming = Boolean(message.streaming);
   const statusStage = message.statusStage || "";
 
-  // Extract unique file citations from the message content or message.sources
-  const extractedSources = useMemo(() => {
-    if (isUser || !message.content) return [];
-    const map = new Map();
-    const text = String(message.content);
-    let m;
-    const regex = new RegExp(GLOBAL_FILE_REF_REGEX.source, "g");
-    while ((m = regex.exec(text)) !== null) {
-      const path = m[1];
-      const rawLines = m[2];
-      const formattedLines = rawLines.includes("-")
-        ? `L${rawLines.replace(/-L?/i, "–")}`
-        : `L${rawLines}`;
-      const key = `${path}:${formattedLines}`;
-      if (!map.has(key)) {
-        map.set(key, { path, lines: formattedLines });
-      }
-    }
-    return Array.from(map.values());
-  }, [isUser, message.content]);
+  const chunks = message.chunks || [];
+  const sourceMap = useMemo(() => new Map(
+    findCitations(String(message.content || "").replace(/^\s*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\s*\1\s*$/gm, ''), chunks)
+      .map((source) => [sourceHref(source), source])
+  ), [message.content, message.chunks]);
+  const extractedSources = Array.from(sourceMap.values());
+  const citationPlugin = useMemo(() => remarkCitations(chunks, sourceMap), [message.chunks, sourceMap]);
 
   const handleCopyMessage = async () => {
     if (!message.content) return;
@@ -160,6 +133,7 @@ export default function MessageItem({ message }) {
   }
 
   return (
+    <TooltipProvider delayDuration={200} skipDelayDuration={100}>
     <motion.article
       initial={{ opacity: 0, y: 8 }}
       animate={{ opacity: 1, y: 0 }}
@@ -186,10 +160,13 @@ export default function MessageItem({ message }) {
           ) : (
             <div className="markdown-body">
               <ReactMarkdown
-                remarkPlugins={[remarkGfm]}
+                remarkPlugins={[remarkGfm, citationPlugin]}
                 components={{
                   code: CodeBlock,
                   pre: ({ children }) => <>{children}</>,
+                  a: ({ href, children, node, ...props }) => sourceMap.has(href)
+                    ? <Citation source={sourceMap.get(href)} chunks={chunks} repo={repo} />
+                    : <a href={href} {...props} target="_blank" rel="noopener noreferrer">{children}</a>,
                 }}
               >
                 {message.content || ""}
@@ -236,22 +213,7 @@ export default function MessageItem({ message }) {
               {sourcesOpen && (
                 <div id={sourcesId} className="mt-2 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                   {extractedSources.map((src) => (
-                    <div
-                      key={`${src.path}:${src.lines}`}
-                      className="flex items-center justify-between rounded-[8px] border border-[#272727] bg-[#191919] px-3 py-1.5 text-[12px] transition-colors hover:border-[#393939] hover:bg-[#212121]"
-                    >
-                      <div className="flex items-center gap-2 truncate pr-2">
-                        <FileText className="h-3.5 w-3.5 shrink-0 text-[#a3a3a3]" />
-                        <span className="truncate font-inter text-[#d4d4d4]">
-                          {src.path}
-                        </span>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        <span className="rounded-[4px] bg-[#262626] px-1.5 py-0.5 font-mono text-[10.5px] text-[#a3a3a3]">
-                          {src.lines}
-                        </span>
-                      </div>
-                    </div>
+                    <Citation key={src.key} source={src} chunks={chunks} repo={repo} expanded />
                   ))}
                 </div>
               )}
@@ -260,5 +222,6 @@ export default function MessageItem({ message }) {
         </div>
       </div>
     </motion.article>
+    </TooltipProvider>
   );
 }
