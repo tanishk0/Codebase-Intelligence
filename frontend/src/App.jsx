@@ -400,7 +400,7 @@ export default function App() {
           setMessages((prev) =>
             prev.map((m) =>
               m.id === tempAssistantId
-                ? { ...m, statusStage: "Synthesizing response..." }
+                ? { ...m, chunks: meta.chunks || [], statusStage: "Synthesizing response..." }
                 : m
             )
           );
@@ -423,6 +423,7 @@ export default function App() {
                 ? {
                     ...m,
                     content: doneEvt.answer || m.content,
+                    chunks: doneEvt.chunks || m.chunks || [],
                     streaming: false,
                     statusStage: "",
                   }
