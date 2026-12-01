@@ -493,7 +493,7 @@ export default function ChatWorkspace({
                 )}
 
                 {messages.map((msg, idx) => (
-                  <MessageItem key={msg.id || `temp-${idx}`} message={msg} />
+                  <MessageItem key={msg.id || `temp-${idx}`} message={msg} repo={activeRepo} />
                 ))}
               </div>
             )}
